@@ -23,6 +23,7 @@ LIBS="src/mesa/libmesa.a src/gallium/auxiliary/libgallium.a
 	src/mesa/glapi/glapi/libglapi_bridge.a src/mesa/glapi/shared-glapi/libglapi.a
 	src/util/libxmlconfig.a src/util/libmesa_util.a src/util/libmesa_util_simd.a src/util/blake3/libblake3.a
 	src/c11/impl/libmesa_util_c11.a"
+mkdir -p "$H/out"
 (cd "$B" && ninja $LIBS)
 nm -g "$B/src/mesa/glapi/glapi/libglapi_bridge.a" > "$H/out/bridge.nm"
 CC="xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0"
