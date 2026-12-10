@@ -1,0 +1,700 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 416d75d..f0a65fd 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -108,6 +108,7 @@ bsd/dev/sweet_ufs.c			standard
+ bsd/dev/sweet_sample.c			standard
+ bsd/dev/sweet_keys.c			standard
+ bsd/dev/sweet_perf.c			standard
++bsd/dev/sweet_thermal.c			standard
+ bsd/dev/sweet_gpu.c			standard
+ bsd/dev/sweet_touch.c			standard
+ bsd/dev/sailfish_wlan.c			standard
+diff --git a/bsd/dev/sweet_perf.c b/bsd/dev/sweet_perf.c
+index 906e679..5664968 100644
+--- a/bsd/dev/sweet_perf.c
++++ b/bsd/dev/sweet_perf.c
+@@ -52,6 +52,7 @@ extern uint64_t sweet_fbcon_stat_kicks, sweet_fbcon_stat_done, sweet_fbcon_stat_
+ extern uint64_t sweet_fb_stat_gap[4];
+ extern uint32_t sweet_touch_moves;
+ void sweet_perf_init(void);
++extern void sweet_thermal_init(void);
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ extern bool sweet_pmic_read(uint16_t ppid, uint8_t addr, uint8_t *out);
+@@ -321,6 +322,65 @@ perf_clocks(void)
+ 	}
+ }
+ 
++/*
++ * Runtime cluster clocks for the thermal governor (sweet_thermal.c), as
++ * Linux's clk-cpu-8996 rate change does it: the cluster first moves to the
++ * GPLL0 aux clock (~300 MHz; lf mux [3:2] = 3, then hf mux [1:0] = 0 = lf),
++ * the PLL is reprogrammed and the hf mux returns to it (clk_pll_start).
++ * Only lowers or restores rates at the voltage boot left: the governor
++ * never asks for more than the cluster ran at when it started. If the PLL
++ * does not lock, the cluster stays on the aux clock: slow, never too fast.
++ * Called from one thread only (the governor).
++ */
++volatile int sweet_perf_clocks_ready;
++
++uint32_t sweet_perf_get_mhz(int cluster);
++bool sweet_perf_set_mhz(int cluster, uint32_t mhz);
++
++static vm_offset_t
++perf_apc(int cluster)
++{
++	static vm_offset_t apc[2];
++	if (!apc[cluster ? 1 : 0]) {
++		apc[cluster ? 1 : 0] = ml_io_map(cluster ? CLK_APC1_PA : CLK_APC0_PA, 0x1000);
++	}
++	return apc[cluster ? 1 : 0];
++}
++
++uint32_t
++sweet_perf_get_mhz(int cluster)
++{
++	vm_offset_t b = perf_apc(cluster);
++	if (!b) {
++		return 0;
++	}
++	uint32_t mux = clk_rd(b, CLK_MUX);
++	if ((mux & 3u) == 1u) {
++		return clk_rd(b, CLK_PLL_L) * 192 / 10;
++	}
++	/* ABL state of the pwr cluster: hf on lf, lf on the PLL's main output at 1228.8 MHz. */
++	if (cluster == 0 && (mux & 0xfu) == 0x4u) {
++		return 1228;
++	}
++	return 0;
++}
++
++bool
++sweet_perf_set_mhz(int cluster, uint32_t mhz)
++{
++	vm_offset_t b = perf_apc(cluster);
++	if (!b || mhz < 300 || mhz > (cluster ? 2150u : 1593u)) {
++		return false;
++	}
++	uint32_t mux = clk_rd(b, CLK_MUX);
++	clk_wr(b, CLK_MUX, (mux & ~0xcu) | (3u << 2));  /* lf: GPLL0 aux */
++	delay(5);
++	clk_wr(b, CLK_MUX, clk_rd(b, CLK_MUX) & ~3u);   /* hf: lf (aux) */
++	delay(5);
++	clk_pll_start(cluster ? &clk_perf : &clk_pwr, b, b, CLK_MUX, 0, mhz);
++	return (clk_rd(b, CLK_MUX) & 3u) == 1u;
++}
++
+ static uint64_t
+ perf_ns(uint64_t abs)
+ {
+@@ -521,6 +581,7 @@ perf_thread(void *arg, wait_result_t result)
+ 	(void)arg;
+ 	(void)result;
+ 	perf_clocks();
++	sweet_perf_clocks_ready = 1;
+ 	/*
+ 	 * sweetddr=MHZ: ask the RPM for that DDR rate (bimc_clk, "clk2" id 0,
+ 	 * sleep + active set) like Linux's bus votes, after turning RPM clock
+@@ -631,6 +692,8 @@ sweet_perf_init(void)
+ 		}
+ 	}
+ 
++	sweet_thermal_init();
++
+ 	int enabled = 1;
+ 	thread_t thread;
+ 	(void)PE_parse_boot_argn("sweetperf", &enabled, sizeof(enabled));
+diff --git a/bsd/dev/sweet_thermal.c b/bsd/dev/sweet_thermal.c
+new file mode 100644
+index 0000000..3e436d6
+--- /dev/null
++++ b/bsd/dev/sweet_thermal.c
+@@ -0,0 +1,291 @@
++/*
++ * Thermal governor (Pixel 1, MSM8996 Pro). Before this the port had none:
++ * a long first boot heated the SoC to 110 C and the TSENS hardware reset
++ * the phone.
++ *
++ * Every 500 ms the 21 TSENS sensors are sampled (tsens-v2: TM block +
++ * 0xa0 + 4n, bits 0-11 signed last temperature in 0.1 C, bit 21 valid;
++ * TM0 0x4a9000 with 13 sensors, TM1 0x4ad000 with 8). Linux msm8996.dtsi
++ * places the CPU sensors at TM0 3/4 (cpu0), 5/6 (cpu1), 8/9 (cpu2), 10/11
++ * (cpu3), the L2/L3 at TM0 7 and 12, the GPU at TM1 6/7.
++ *
++ * On the hottest sensor T the governor steps both CPU clusters through
++ * the levels below (sweet_perf_set_mhz, at the boot voltage):
++ *   T >= hard (100.0 C)                     straight to the last level
++ *   T >= up   (85.0 C), 2 s since a change  one level down in clock
++ *   T <  down (78.0 C), 5 s since a change  one level back up
++ * and above 95 C caps charging at 500 mA (SweetBattery), released below
++ * 85 C. No level is faster than what the cluster ran at when the governor
++ * started (turbo/boost included).
++ *
++ * The samples (instant, ~4 s average, peak hold decaying 2 C/s) are also
++ * what SweetThermalHID.cpp reports to thermalmonitord.
++ *
++ * Boot-args: sweettherm=0 samples and logs but never changes a clock;
++ * sweettherm_up / sweettherm_down / sweettherm_hard in 0.1 C;
++ * sweetthermtest=SECS spins four lowest-priority threads for SECS seconds
++ * starting 30 s after boot (a synthetic load to watch the governor work).
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <kern/clock.h>
++#include <kern/thread.h>
++#include <kern/sched_prim.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern volatile int sweet_perf_clocks_ready;
++extern uint32_t sweet_perf_get_mhz(int cluster);
++extern bool sweet_perf_set_mhz(int cluster, uint32_t mhz);
++/* osfmk/kern/thread.h has it for Mach code only. */
++extern kern_return_t kernel_thread_start_priority(thread_continue_t continuation, void *parameter,
++    integer_t priority, thread_t *new_thread);
++#define THERM_TEST_PRI  4               /* MAXPRI_THROTTLE: below every user thread */
++
++void sweet_thermal_init(void);
++int sweet_thermal_temp(uint32_t mask, int mode);
++
++/* Charge current cap for SweetBattery in mA, 0 = none. */
++volatile uint32_t sweet_thermal_charge_cap_ma;
++/* Reads by thermalmonitord (SweetThermalHID.cpp), for the log. */
++volatile uint32_t sweet_thermal_hid_reads;
++
++#define TS_N            21
++#define TS_INVALID      (-10000)
++#define TS_CPU_MASK     ((1u << 3) | (1u << 4) | (1u << 5) | (1u << 6) | \
++	                 (1u << 8) | (1u << 9) | (1u << 10) | (1u << 11))
++
++static int16_t ts_inst[TS_N];
++static int32_t ts_avg16[TS_N];          /* EWMA, 1/8 per sample, x16 */
++static int16_t ts_peak[TS_N];
++static volatile uint32_t ts_gen;        /* odd while the arrays change */
++static int therm_wait_chan;
++
++#define LEVELS 6
++static const uint32_t lvl_perf[LEVELS] = {1363, 1190, 1036, 883, 729, 576};
++static const uint32_t lvl_pwr[LEVELS] = {1228, 1075, 960, 806, 652, 556};
++
++static void
++therm_wait_ms(unsigned ms)
++{
++	uint64_t deadline;
++	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
++	(void)assert_wait_deadline(&therm_wait_chan, THREAD_UNINT, deadline);
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++static uint32_t
++ts_rd(vm_offset_t b, uint32_t off)
++{
++	return *(volatile uint32_t *)(b + off);
++}
++
++static void
++ts_sample(void)
++{
++	static vm_offset_t tm[2];
++	static const uint32_t pa[2] = {0x4a9000u, 0x4ad000u}, n[2] = {13, 8};
++	static bool first = true;
++	int16_t v[TS_N];
++
++	for (int b = 0; b < 2; b++) {
++		if (!tm[b]) {
++			tm[b] = ml_io_map(pa[b], 0x1000);
++		}
++		for (uint32_t i = 0; i < n[b]; i++) {
++			int idx = b * 13 + (int)i;
++			v[idx] = TS_INVALID;
++			if (!tm[b]) {
++				continue;
++			}
++			uint32_t r = ts_rd(tm[b], 0xa0 + 4 * i);
++			int t = (int)(r & 0xfffu);
++			if (t & 0x800) {
++				t -= 0x1000;
++			}
++			if (r & (1u << 21)) {
++				v[idx] = (int16_t)t;
++			}
++		}
++	}
++	ts_gen++;
++	__asm__ volatile ("dmb ish" ::: "memory");
++	for (int i = 0; i < TS_N; i++) {
++		if (v[i] == TS_INVALID) {
++			ts_inst[i] = TS_INVALID;
++			continue;
++		}
++		if (first || ts_inst[i] == TS_INVALID) {
++			ts_avg16[i] = v[i] * 16;
++			ts_peak[i] = v[i];
++		} else {
++			ts_avg16[i] += (v[i] * 16 - ts_avg16[i]) / 8;
++			ts_peak[i] = (int16_t)MAX((int)v[i], ts_peak[i] - 10);    /* -1.0 C per 500 ms */
++		}
++		ts_inst[i] = v[i];
++	}
++	first = false;
++	__asm__ volatile ("dmb ish" ::: "memory");
++	ts_gen++;
++}
++
++/*
++ * Temperature in 0.1 C over the sensors in mask (bit = TM0 index, TM1 index
++ * + 13): mode 0 hottest instant, 1 hottest average, 2 hottest peak, 3
++ * coolest instant. TS_INVALID before the first sample.
++ */
++int
++sweet_thermal_temp(uint32_t mask, int mode)
++{
++	int r = TS_INVALID;
++	uint32_t g;
++	do {
++		g = ts_gen;
++		__asm__ volatile ("dmb ish" ::: "memory");
++		r = TS_INVALID;
++		for (int i = 0; i < TS_N; i++) {
++			if (!(mask & (1u << i)) || ts_inst[i] == TS_INVALID) {
++				continue;
++			}
++			int t = mode == 1 ? ts_avg16[i] / 16 : mode == 2 ? ts_peak[i] : ts_inst[i];
++			if (r == TS_INVALID || (mode == 3 ? t < r : t > r)) {
++				r = t;
++			}
++		}
++		__asm__ volatile ("dmb ish" ::: "memory");
++	} while ((g & 1u) || g != ts_gen);
++	return r;
++}
++
++static int
++ts_hottest(int *which)
++{
++	int r = TS_INVALID;
++	for (int i = 0; i < TS_N; i++) {
++		if (ts_inst[i] != TS_INVALID && (r == TS_INVALID || ts_inst[i] > r)) {
++			r = ts_inst[i];
++			*which = i;
++		}
++	}
++	return r;
++}
++
++#define T_FMT(t)        (t) / 10, ((t) % 10 + 10) % 10
++#define S_FMT(i)        (i) >= 13 ? 1 : 0, (i) >= 13 ? (i) - 13 : (i)
++
++static void
++therm_thread(void *arg, wait_result_t result)
++{
++	(void)arg;
++	(void)result;
++	int on = 1, up = 850, down = 780, hard = 1000;
++	(void)PE_parse_boot_argn("sweettherm", &on, sizeof(on));
++	(void)PE_parse_boot_argn("sweettherm_up", &up, sizeof(up));
++	(void)PE_parse_boot_argn("sweettherm_down", &down, sizeof(down));
++	(void)PE_parse_boot_argn("sweettherm_hard", &hard, sizeof(hard));
++
++	/* Sample right away (thermalmonitord may ask early); act once the boot clocks are set. */
++	uint32_t top[2] = {0, 0};
++	int level = 0, since = 0, tick = 0, wait = 0;
++	bool active = false;
++	for (;;) {
++		ts_sample();
++		if (!active && sweet_perf_clocks_ready && on) {
++			top[0] = sweet_perf_get_mhz(0);
++			top[1] = sweet_perf_get_mhz(1);
++			active = top[0] != 0 && top[1] != 0;
++			printf("SWEET THERMAL: governor %s: pwr %u perf %u MHz at start, up %d.%d down %d.%d hard %d.%d C\n",
++			    active ? "on" : "OFF (cluster clock unknown)", top[0], top[1],
++			    T_FMT(up), T_FMT(down), T_FMT(hard));
++		} else if (!active && !on && !wait) {
++			printf("SWEET THERMAL: governor off (sweettherm=0), sampling only\n");
++			wait = 1;
++		}
++		int which = 0, t = ts_hottest(&which);
++		since++;
++		if (active && t != TS_INVALID) {
++			int want = level;
++			if (t >= hard) {
++				want = LEVELS - 1;
++			} else if (t >= up && since >= 4 && level < LEVELS - 1) {
++				want = level + 1;
++			} else if (t < down && since >= 10 && level > 0) {
++				want = level - 1;
++			}
++			if (want != level) {
++				uint32_t pwr = MIN(lvl_pwr[want], top[0]), perf = MIN(lvl_perf[want], top[1]);
++				bool ok0 = sweet_perf_set_mhz(0, pwr), ok1 = sweet_perf_set_mhz(1, perf);
++				printf("SWEET THERMAL: %d.%d C (tsens%d.%d) level %d -> %d: pwr %u perf %u MHz%s\n",
++				    T_FMT(t), S_FMT(which), level, want, pwr, perf, ok0 && ok1 ? "" : " (PLL FAILED: cluster on aux clock)");
++				level = want;
++				since = 0;
++			}
++			uint32_t cap = sweet_thermal_charge_cap_ma;
++			if (!cap && t >= 950) {
++				sweet_thermal_charge_cap_ma = 500;
++				printf("SWEET THERMAL: %d.%d C: charging capped at 500 mA\n", T_FMT(t));
++			} else if (cap && t < 850) {
++				sweet_thermal_charge_cap_ma = 0;
++				printf("SWEET THERMAL: %d.%d C: charging cap released\n", T_FMT(t));
++			}
++		}
++		if (++tick % 20 == 0 && t != TS_INVALID) {
++			int cpu = sweet_thermal_temp(TS_CPU_MASK, 0), gpu = sweet_thermal_temp((1u << 19) | (1u << 20), 0);
++			printf("SWEET THERMAL: hottest %d.%d C (tsens%d.%d), cpu %d.%d gpu %d.%d, level %d, charge cap %u mA, hid reads %u\n",
++			    T_FMT(t), S_FMT(which), T_FMT(cpu), T_FMT(gpu), level, sweet_thermal_charge_cap_ma,
++			    sweet_thermal_hid_reads);
++		}
++		therm_wait_ms(500);
++	}
++}
++
++static volatile uint64_t therm_test_end;
++
++static void
++therm_spin(void *arg, wait_result_t result)
++{
++	(void)result;
++	uint64_t x = (uintptr_t)arg;
++	while (mach_absolute_time() < therm_test_end) {
++		for (int i = 0; i < 100000; i++) {
++			x = x * 6364136223846793005ull + 1442695040888963407ull;
++		}
++	}
++	printf("SWEET THERMAL: test load %llu done\n", x & 3);
++}
++
++static void
++therm_test(void *arg, wait_result_t result)
++{
++	(void)result;
++	unsigned secs = (unsigned)(uintptr_t)arg;
++	therm_wait_ms(30000);
++	uint64_t len;
++	clock_interval_to_absolutetime_interval(secs, NSEC_PER_SEC, &len);
++	therm_test_end = mach_absolute_time() + len;
++	printf("SWEET THERMAL: test load: 4 threads for %u s\n", secs);
++	for (uintptr_t i = 0; i < 4; i++) {
++		thread_t t;
++		if (kernel_thread_start_priority(therm_spin, (void *)i, THERM_TEST_PRI, &t) == KERN_SUCCESS) {
++			thread_deallocate(t);
++		}
++	}
++}
++
++void
++sweet_thermal_init(void)
++{
++	thread_t t;
++	if (kernel_thread_start(therm_thread, NULL, &t) == KERN_SUCCESS) {
++		thread_deallocate(t);
++	}
++	unsigned test = 0;
++	if (PE_parse_boot_argn("sweetthermtest", &test, sizeof(test)) && test > 0) {
++		if (kernel_thread_start(therm_test, (void *)(uintptr_t)test, &t) == KERN_SUCCESS) {
++			thread_deallocate(t);
++		}
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/iokit/Kernel/arm/SweetBattery.cpp b/iokit/Kernel/arm/SweetBattery.cpp
+index bec47e0..f2d5283 100644
+--- a/iokit/Kernel/arm/SweetBattery.cpp
++++ b/iokit/Kernel/arm/SweetBattery.cpp
+@@ -45,7 +45,8 @@ private:
+ 	uint8_t fLastRegs[6];
+ 	bool fWasExternal;
+ 	unsigned fChargeMA;
+-	void setupCharger(void);
++	unsigned fAppliedMA;            /* limit last written, 0 = none yet */
++	void setupCharger(unsigned limitMA);
+ 	static bool secWrite(uint16_t address, uint8_t mask, uint8_t value);
+ 	void putNumber(const char *key, UInt32 value);
+ 	void putBool(const char *key, bool value);
+@@ -200,8 +201,12 @@ SweetBattery::secWrite(uint16_t address, uint8_t mask, uint8_t value)
+ 	return sweet_pmic_write(ppid, (uint8_t)address, (uint8_t)((old & ~mask) | (value & mask)));
+ }
+ 
++/* Thermal governor's charge cap in mA, 0 = none (bsd/dev/sweet_thermal.c). */
++extern "C" volatile uint32_t sweet_thermal_charge_cap_ma;
++
++/* Input current limit = limitMA, fast-charge current = min(2000, limitMA) when capped. */
+ void
+-SweetBattery::setupCharger(void)
++SweetBattery::setupCharger(unsigned limitMA)
+ {
+ 	/* usb_ilim_ma_table_8996 (FCC uses the same table). */
+ 	static const uint16_t ma[] = {300, 400, 500, 600, 700, 800, 900, 1000, 1100,
+@@ -209,10 +214,10 @@ SweetBattery::setupCharger(void)
+ 	    2050, 2100, 2200, 2300, 2400, 2500, 2600, 2700, 2800, 2900, 3000};
+ 	uint8_t icl = 0, fcc = 0;
+ 	for (uint8_t i = 0; i < sizeof(ma) / sizeof(ma[0]); i++) {
+-		if (ma[i] <= fChargeMA) {
++		if (ma[i] <= limitMA) {
+ 			icl = i;
+ 		}
+-		if (ma[i] <= 2000) {
++		if (ma[i] <= 2000 && (limitMA == fChargeMA || ma[i] <= limitMA)) {
+ 			fcc = i;
+ 		}
+ 	}
+@@ -254,8 +259,14 @@ SweetBattery::poll(void)
+ 	unsigned percent = soc == 0xff ? 100 : soc == 0 ? 0 :
+ 	    ((unsigned)(soc - 1) * 98 + 126) / 253 + 1;
+ 	bool external = (usb & 0x04u) && !(usb & 0x02u) && (input & 0x38u);
+-	if (external && !fWasExternal && fChargeMA != 0) {
+-		setupCharger();
++	unsigned cap = sweet_thermal_charge_cap_ma;
++	unsigned limit = cap && cap < fChargeMA ? cap : fChargeMA;
++	if (external && fChargeMA != 0 && (!fWasExternal || limit != fAppliedMA)) {
++		setupCharger(limit);
++		fAppliedMA = limit;
++	}
++	if (!external) {
++		fAppliedMA = 0;
+ 	}
+ 	fWasExternal = external;
+ 	bool full = external && (chgr_rt & 0x82u);
+diff --git a/iokit/Kernel/arm/hid/SweetThermalHID.cpp b/iokit/Kernel/arm/hid/SweetThermalHID.cpp
+new file mode 100644
+index 0000000..e619d79
+--- /dev/null
++++ b/iokit/Kernel/arm/hid/SweetThermalHID.cpp
+@@ -0,0 +1,204 @@
++/*
++ * SWEET: temperature sensors for thermalmonitord.
++ *
++ * thermalmonitord (D20AP-Info.plist, "Sensors") finds its sensors among the
++ * HID event services with PrimaryUsagePage 0xff00 (Apple vendor) and
++ * PrimaryUsage 5 (temperature sensor) by their Product name, and reads each
++ * with IOHIDServiceClientCopyEvent(kIOHIDEventTypeTemperature): through
++ * backboardd's HID event system to IOHIDEventServiceUserClient::copyEvent.
++ *
++ * SweetThermalHID (matched on IOResources) publishes one SweetHIDTemperature
++ * per name the D20 configuration lists for real sensors, fed from the TSENS
++ * samples of the thermal governor (bsd/dev/sweet_thermal.c):
++ *
++ *   PMGR SOC Die Temp Sensor0..3  CPU 0..3 (TSENS 0.3/4, 0.5/6, 0.8/9, 0.10/11)
++ *   ACC Temp Sensor0..2           pwr cluster, perf cluster, L2/L3 (0.7, 0.12)
++ *   "Avg: " / "Max: " variants    ~4 s average / peak hold of the same
++ *   PMU tdev1..5, PMU tcal        TSENS 1.0..1.5 (non-CPU parts of the die)
++ *   PMU tjunc                     hottest sensor
++ *   gas gauge battery, mic1/2,    the coolest sensor: board proxies, the
++ *   Tarc, NAND CH0 temp           phone has no readout for these yet
++ *
++ * A Snapdragon 821 runs far hotter than an A11 (70 C in light use, where the
++ * D20 die loop targets 80 C), so every value is reported sweettherm_off
++ * (default 150 = 15.0 C) lower than measured; the kernel log keeps raw values.
++ *
++ * Each service logs its first read and any properties pushed to it, since
++ * thermalmonitord's own log is not visible here.
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <IOKit/IOLib.h>
++#include <IOKit/IOService.h>
++#include <libkern/c++/OSString.h>
++#include <libkern/c++/OSDictionary.h>
++#include <libkern/c++/OSCollectionIterator.h>
++#include <pexpert/pexpert.h>
++
++#include "IOHIDEventService.h"
++#include "IOHIDEvent.h"
++#include "IOHIDKeys.h"
++
++extern "C" uint64_t mach_absolute_time(void);
++extern "C" int sweet_thermal_temp(uint32_t mask, int mode);
++extern "C" volatile uint32_t sweet_thermal_hid_reads;
++
++#define TS_INVALID      (-10000)
++#define T0(i)           (1u << (i))             /* TSENS 0.i */
++#define T1(i)           (1u << (13 + (i)))      /* TSENS 1.i */
++#define TS_ALL          ((1u << 21) - 1)
++
++enum { MODE_INST = 0, MODE_AVG = 1, MODE_PEAK = 2, MODE_COOLEST = 3 };
++
++static const struct {
++	const char *name;
++	uint32_t mask;
++	int mode;
++} gSensors[] = {
++	{"PMGR SOC Die Temp Sensor0", T0(3) | T0(4), MODE_INST},
++	{"Avg: PMGR SOC Die Temp Sensor0", T0(3) | T0(4), MODE_AVG},
++	{"Max: PMGR SOC Die Temp Sensor0", T0(3) | T0(4), MODE_PEAK},
++	{"PMGR SOC Die Temp Sensor1", T0(5) | T0(6), MODE_INST},
++	{"Avg: PMGR SOC Die Temp Sensor1", T0(5) | T0(6), MODE_AVG},
++	{"Max: PMGR SOC Die Temp Sensor1", T0(5) | T0(6), MODE_PEAK},
++	{"PMGR SOC Die Temp Sensor2", T0(8) | T0(9), MODE_INST},
++	{"Avg: PMGR SOC Die Temp Sensor2", T0(8) | T0(9), MODE_AVG},
++	{"Max: PMGR SOC Die Temp Sensor2", T0(8) | T0(9), MODE_PEAK},
++	{"PMGR SOC Die Temp Sensor3", T0(10) | T0(11), MODE_INST},
++	{"Avg: PMGR SOC Die Temp Sensor3", T0(10) | T0(11), MODE_AVG},
++	{"Max: PMGR SOC Die Temp Sensor3", T0(10) | T0(11), MODE_PEAK},
++	{"ACC Temp Sensor0", T0(3) | T0(4) | T0(5) | T0(6), MODE_INST},
++	{"Avg: ACC Temp Sensor0", T0(3) | T0(4) | T0(5) | T0(6), MODE_AVG},
++	{"Max: ACC Temp Sensor0", T0(3) | T0(4) | T0(5) | T0(6), MODE_PEAK},
++	{"ACC Temp Sensor1", T0(8) | T0(9) | T0(10) | T0(11), MODE_INST},
++	{"Avg: ACC Temp Sensor1", T0(8) | T0(9) | T0(10) | T0(11), MODE_AVG},
++	{"Max: ACC Temp Sensor1", T0(8) | T0(9) | T0(10) | T0(11), MODE_PEAK},
++	{"ACC Temp Sensor2", T0(7) | T0(12), MODE_INST},
++	{"Avg: ACC Temp Sensor2", T0(7) | T0(12), MODE_AVG},
++	{"Max: ACC Temp Sensor2", T0(7) | T0(12), MODE_PEAK},
++	{"PMU tdev1", T1(0), MODE_INST},
++	{"PMU tdev2", T1(1), MODE_INST},
++	{"PMU tdev3", T1(2), MODE_INST},
++	{"PMU tdev4", T1(3), MODE_INST},
++	{"PMU tdev5", T1(4), MODE_INST},
++	{"PMU tcal", T1(5), MODE_INST},
++	{"PMU tjunc", TS_ALL, MODE_INST},
++	{"gas gauge battery", TS_ALL, MODE_COOLEST},
++	{"mic1", TS_ALL, MODE_COOLEST},
++	{"mic2", TS_ALL, MODE_COOLEST},
++	{"Tarc", TS_ALL, MODE_COOLEST},
++	{"NAND CH0 temp", TS_ALL, MODE_COOLEST},
++};
++#define SENSOR_COUNT (sizeof(gSensors) / sizeof(gSensors[0]))
++
++static int gOffset = 150;       /* 0.1 C */
++
++class SweetHIDTemperature : public IOHIDEventService {
++	OSDeclareDefaultStructors(SweetHIDTemperature);
++public:
++	bool initSensor(unsigned index);
++	virtual IOHIDEvent *copyEvent(IOHIDEventType type, IOHIDEvent *matching = 0, IOOptionBits options = 0) APPLE_KEXT_OVERRIDE;
++	virtual IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
++protected:
++	virtual UInt32 getPrimaryUsagePage() APPLE_KEXT_OVERRIDE { return 0xff00; }
++	virtual UInt32 getPrimaryUsage() APPLE_KEXT_OVERRIDE { return 0x0005; }
++	virtual UInt32 getProductID() APPLE_KEXT_OVERRIDE { return 0x100 + fIndex; }
++	virtual OSString *getProduct() APPLE_KEXT_OVERRIDE { return OSString::withCString(gSensors[fIndex].name); }
++	virtual UInt32 getReportInterval() APPLE_KEXT_OVERRIDE { return 1000000; }	/* us */
++private:
++	unsigned fIndex;
++	bool fRead;
++	unsigned fPushes;
++};
++OSDefineMetaClassAndStructors(SweetHIDTemperature, IOHIDEventService);
++
++bool
++SweetHIDTemperature::initSensor(unsigned index)
++{
++	if (index >= SENSOR_COUNT || !init()) {
++		return false;
++	}
++	fIndex = index;
++	return true;
++}
++
++IOHIDEvent *
++SweetHIDTemperature::copyEvent(IOHIDEventType type, IOHIDEvent *matching __unused, IOOptionBits options __unused)
++{
++	if (type != kIOHIDEventTypeTemperature) {
++		IOLog("SWEET THERMAL HID: '%s' asked for event type %u\n", gSensors[fIndex].name, (unsigned)type);
++		return NULL;
++	}
++	int t = sweet_thermal_temp(gSensors[fIndex].mask, gSensors[fIndex].mode);
++	if (t == TS_INVALID) {
++		return NULL;
++	}
++	int reported = t - gOffset;
++	sweet_thermal_hid_reads++;
++	if (!fRead) {
++		fRead = true;
++		IOLog("SWEET THERMAL HID: first read of '%s': %d.%d C (raw %d.%d)\n", gSensors[fIndex].name,
++		    reported / 10, (reported % 10 + 10) % 10, t / 10, (t % 10 + 10) % 10);
++	}
++	/* IOFixed 16.16 degrees C. */
++	return IOHIDEvent::temperatureEvent(mach_absolute_time(), (IOFixed)(reported * 65536 / 10), 0);
++}
++
++IOReturn
++SweetHIDTemperature::setProperties(OSObject *properties)
++{
++	OSDictionary *dict = OSDynamicCast(OSDictionary, properties);
++	if (dict && fPushes < 8) {
++		fPushes++;
++		char keys[160];
++		int m = 0;
++		keys[0] = 0;
++		OSCollectionIterator *it = OSCollectionIterator::withCollection(dict);
++		while (it) {
++			OSString *key = OSDynamicCast(OSString, it->getNextObject());
++			if (!key) {
++				break;
++			}
++			if (m < (int)sizeof(keys) - 2) {
++				m += snprintf(keys + m, sizeof(keys) - m, "%s%s", m ? "," : "", key->getCStringNoCopy());
++			}
++		}
++		OSSafeReleaseNULL(it);
++		IOLog("SWEET THERMAL HID: '%s' set properties: %s\n", gSensors[fIndex].name, keys);
++	}
++	return IOHIDEventService::setProperties(properties);
++}
++
++/* Matched on IOResources: creates the sensor services under itself. */
++class SweetThermalHID : public IOService {
++	OSDeclareDefaultStructors(SweetThermalHID);
++public:
++	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++};
++OSDefineMetaClassAndStructors(SweetThermalHID, IOService);
++
++bool
++SweetThermalHID::start(IOService *provider)
++{
++	if (!IOService::start(provider)) {
++		return false;
++	}
++	(void)PE_parse_boot_argn("sweettherm_off", &gOffset, sizeof(gOffset));
++	unsigned started = 0;
++	for (unsigned i = 0; i < SENSOR_COUNT; i++) {
++		SweetHIDTemperature *s = OSTypeAlloc(SweetHIDTemperature);
++		if (s && s->initSensor(i) && s->attach(this)) {
++			if (s->start(this)) {
++				s->registerService();
++				started++;
++			} else {
++				s->detach(this);
++			}
++		}
++		OSSafeReleaseNULL(s);
++	}
++	registerService();
++	IOLog("SWEET THERMAL HID: %u of %u sensors published, offset -%d.%d C\n", started, (unsigned)SENSOR_COUNT,
++	    gOffset / 10, gOffset % 10);
++	return true;
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
+index 5b04f5c..ea50940 100644
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -83,6 +83,11 @@ const char * gIOKernelConfigTables =
+     "     'IOMatchCategory' = SweetBattery;"
+     "   },"
+     "   {"
++    "     'IOClass'         = SweetThermalHID;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOMatchCategory' = SweetThermalHID;"
++    "   },"
++    "   {"
+     "     'IOClass'         = SweetGPU;"
+     "     'IOProviderClass' = IOResources;"
+     "     'IOMatchCategory' = SweetGPU;"
+diff --git a/iokit/conf/files.arm64 b/iokit/conf/files.arm64
+index 5518e6b..3ad7448 100644
+--- a/iokit/conf/files.arm64
++++ b/iokit/conf/files.arm64
+@@ -18,6 +18,7 @@ iokit/Kernel/arm/SweetFramebuffer.cpp                            optional iokitc
+ iokit/Kernel/arm/SweetBattery.cpp                                optional iokitcpp
+ iokit/Kernel/arm/SweetGPU.cpp                                    optional iokitcpp
+ iokit/Kernel/arm/hid/SweetHID.cpp                                optional iokitcpp
++iokit/Kernel/arm/hid/SweetThermalHID.cpp                         optional iokitcpp
+ iokit/Kernel/arm/hid/IOHIDEvent.cpp                              optional iokitcpp
+ iokit/Kernel/arm/hid/IOHIDEventServiceQueue.cpp                  optional iokitcpp
+ iokit/Kernel/arm/hid/IOHIDEventServiceUserClient.cpp             optional iokitcpp
