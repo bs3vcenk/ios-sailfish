@@ -1,0 +1,161 @@
+diff --git a/bsd/dev/sailfish_wlan.c b/bsd/dev/sailfish_wlan.c
+index 91a3652..e4ea952 100644
+--- a/bsd/dev/sailfish_wlan.c
++++ b/bsd/dev/sailfish_wlan.c
+@@ -2769,11 +2769,26 @@ static uint32_t wl_ifq_head, wl_ifq_count;
+ 
+ void sailfish_wlan_output(mbuf_t m);
+ 
++static uint32_t wl_out_calls, wl_out_down, wl_out_full;     /* frames from the stack; dropped: link down, queue full */
++
+ void
+ sailfish_wlan_output(mbuf_t m)
+ {
++	uint32_t call = ++wl_out_calls;
++	if (call <= 12) {                               /* the first frames iOS sends: what, where, when */
++		uint8_t h[14] = { 0 };
++		size_t len = mbuf_pkthdr_len(m);
++		(void)mbuf_copydata(m, 0, MIN(len, sizeof(h)), h);
++		printf("SAILFISH WLAN: out #%u: %zu bytes, type %02x%02x, to %02x:%02x:%02x:%02x:%02x:%02x, link %s\n", call, len,
++		    h[12], h[13], h[0], h[1], h[2], h[3], h[4], h[5], wl_net_up ? "up" : "DOWN");
++	}
+ 	lck_mtx_lock(wl_ifq_lock);
+ 	if (wl_ifq_count == WL_IFQ || !wl_net_up) {
++		if (wl_net_up) {
++			wl_out_full++;
++		} else {
++			wl_out_down++;
++		}
+ 		lck_mtx_unlock(wl_ifq_lock);
+ 		mbuf_freem(m);
+ 		return;
+@@ -2818,6 +2833,10 @@ sailfish_wlan_output(mbuf_t m)
+ #define A80211_ASSOCIATE_RESULT 21
+ #define A80211_DISASSOCIATE     22
+ #define A80211_AUTH_TYPE        2
++#define A80211_PROTMODE         6
++#define A80211_RATE             8
++#define A80211_INT_MIT          18
++#define A80211_MCS              57
+ #define A80211_HARDWARE_VERSION 44
+ #define A80211_SUP_CHANNELS     27
+ #define A80211_DRIVER_VERSION   43
+@@ -2984,6 +3003,23 @@ sailfish_wlan_a80211(int set, uint32_t type, int32_t *val, user_addr_t data, uin
+ 			*val = 1;
+ 			err = 0;
+ 			break;
++		case A80211_RATE:                       /* value: tx rate in Mbps (no rate readout from the firmware yet: HT20 MCS 7) */
++			*val = up ? 72 : 0;
++			err = up ? 0 : ENXIO;
++			break;
++		case A80211_MCS:                        /* value: MCS index */
++			*val = up ? 7 : 0;
++			err = up ? 0 : ENXIO;
++			break;
++		case A80211_INT_MIT:                    /* value: interference mitigation (auto) */
++			*val = 1;
++			err = 0;
++			break;
++		case A80211_PROTMODE:                   /* {version, protection mode (off), threshold} */
++			w[1] = 0;
++			w[2] = 0;
++			n = 12;
++			break;
+ 		case A80211_POWERSAVE:                  /* value: off */
+ 			*val = 0;
+ 			err = 0;
+@@ -3150,6 +3186,30 @@ static uint32_t wl_drop_test;                   /* boot-arg sailfishdrop: deauth
+  * drops when shorter: {down, rssi, snr, noise, ..., involuntary @16,
+  * reason @20}).
+  */
++/* en0 as the BSD stack sees it: flags and the first IPv4 address (diagnostic). */
++static void
++wl_if_state(char *buf, size_t size)
++{
++	ifnet_t ifp = NULL;
++	ifaddr_t *addrs = NULL;
++	char ip[20] = "none";
++	if (ifnet_find_by_name("en0", &ifp) != 0 || !ifp) {
++		snprintf(buf, size, "en0 missing");
++		return;
++	}
++	uint16_t fl = ifnet_flags(ifp);
++	if (ifnet_get_address_list_family(ifp, &addrs, AF_INET) == 0 && addrs) {
++		struct sockaddr_in sin;
++		if (addrs[0] && ifaddr_address(addrs[0], (struct sockaddr *)&sin, sizeof(sin)) == 0) {
++			uint32_t a = ntohl(sin.sin_addr.s_addr);
++			snprintf(ip, sizeof(ip), "%u.%u.%u.%u", a >> 24, (a >> 16) & 0xff, (a >> 8) & 0xff, a & 0xff);
++		}
++		ifnet_free_address_list(addrs);
++	}
++	snprintf(buf, size, "en0 flags %#x (%s%s) inet %s", fl, (fl & IFF_UP) ? "UP" : "down", (fl & IFF_RUNNING) ? ",RUNNING" : "", ip);
++	ifnet_release(ifp);
++}
++
+ static void
+ wl_link_changed(bool up, bool involuntary)
+ {
+@@ -3159,6 +3219,9 @@ wl_link_changed(bool up, bool involuntary)
+ 	uint32_t reason = involuntary ? 4 : 0;
+ 	wl_net_up = up;
+ 	sailfish_wlan_iokit_link(up);
++	char st[96];
++	wl_if_state(st, sizeof(st));
++	printf("SAILFISH WLAN: link %s: %s, stack frames so far %u (dropped link down %u)\n", up ? "up" : "down", st, wl_out_calls, wl_out_down);
+ 	ev[0] = !up;
+ 	memcpy(ev + 4, &rssi, 4);
+ 	memcpy(ev + 8, &snr, 2);
+@@ -3303,6 +3366,12 @@ wl_run(void)
+ 			    wl_htt_rx - rx0, wl_irqs, (uint16_t)(wl_tx_id - wl_txc_n), wl_ifq_count, rd(wl_bar, Q_FW_IND),
+ 			    rd(wl_dbi, 0x728) & 0x3fu, rd(wl_dbi, DBI_LINK_STATUS) >> 16, wl_temp() / 10, (wl_temp() % 10 + 10) % 10,
+ 			    wl_temp_max_id / 16, wl_temp_max_id % 16);
++			if (wl_net_up) {
++				char st[96];
++				wl_if_state(st, sizeof(st));
++				printf("SAILFISH WLAN: stack: %u frames in, dropped link down %u queue full %u; %s\n", wl_out_calls, wl_out_down,
++				    wl_out_full, st);
++			}
+ 		}
+ 		mbuf_t m = NULL;
+ 		lck_mtx_lock(wl_ifq_lock);
+@@ -3713,6 +3782,30 @@ wl_thread(__unused void *arg, __unused wait_result_t wr_)
+ 	thread_terminate(current_thread());
+ }
+ 
++
++static int
++wl_hexval(char c)
++{
++	return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
++}
++
++/* In place: %XX -> the byte XX. */
++static void
++wl_unescape(char *str)
++{
++	char *o = str;
++	for (const char *c = str; *c; c++) {
++		int hi, lo;
++		if (c[0] == '%' && (hi = wl_hexval(c[1])) >= 0 && (lo = wl_hexval(c[2])) >= 0) {
++			*o++ = (char)(hi << 4 | lo);
++			c += 2;
++		} else {
++			*o++ = *c;
++		}
++	}
++	*o = 0;
++}
++
+ void
+ sailfish_wlan_init(void)
+ {
+@@ -3721,6 +3814,9 @@ sailfish_wlan_init(void)
+ 	(void)PE_parse_boot_argn("sailfishwlan", &on, sizeof(on));
+ 	(void)PE_parse_boot_argn("sailfishssid", wl_ssid, sizeof(wl_ssid));
+ 	(void)PE_parse_boot_argn("sailfishpsk", wl_psk, sizeof(wl_psk));
++	/* Boot-args end at a space: %XX in either stands for that byte (sailfishssid=My%20Net). */
++	wl_unescape((char *)wl_ssid);
++	wl_unescape((char *)wl_psk);
+ 	(void)PE_parse_boot_argn("sailfishdrop", &wl_drop_test, sizeof(wl_drop_test));
+ 	if (!on) {
+ 		return;
