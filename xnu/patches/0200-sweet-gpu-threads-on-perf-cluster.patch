@@ -1,0 +1,84 @@
+diff --git a/bsd/dev/sweet_perf.c b/bsd/dev/sweet_perf.c
+index 6f7a8fc..d7b984f 100644
+--- a/bsd/dev/sweet_perf.c
++++ b/bsd/dev/sweet_perf.c
+@@ -42,6 +42,8 @@
+ #include <kern/kalloc.h>
+ #include <kern/thread.h>
+ #include <kern/sched_prim.h>
++#include <kern/cpu_number.h>
++#include <os/atomic_private.h>
+ #include <machine/machine_routines.h>
+ #include <pexpert/pexpert.h>
+ 
+@@ -980,6 +982,48 @@ fastboot_thread(void *arg, wait_result_t result)
+ 	printf("SWEET FASTBOOT: still running after PS_HOLD\n");
+ }
+ 
++/*
++ * 0200: a thread that submits GPU work does the CPU half of every frame
++ * (backboardd's CoreAnimation render thread: ~30 ms of CPU a frame, 0198
++ * profile). XNU sees four equal cores, so it lands on the pwr cluster (CPU
++ * 0/1, <= 1593.6 MHz) as often as on the perf cluster (CPU 2/3, <= 2150.4).
++ * Bind it to the perf cluster on its first submit, CPU 3 and 2 in turn, as
++ * ios-sweet_k6a 0203/0217 do for the A76s. thread_bind returns the earlier
++ * binding: a thread bound already (by us or anyone) is put back as it was.
++ * Boot-arg sweetbindfast=0 turns it off.
++ */
++static int perf_bindfast = -1;
++static uint32_t perf_bound_n;
++
++void sweet_perf_bind_fast(void);
++void
++sweet_perf_bind_fast(void)
++{
++	if (perf_bindfast < 0) {
++		int v = 1;
++		PE_parse_boot_argn("sweetbindfast", &v, sizeof(v));
++		perf_bindfast = v;
++	}
++	if (perf_bindfast == 0 || ml_get_cpu_count() < 4) {
++		return;
++	}
++	uint32_t n = os_atomic_load(&perf_bound_n, relaxed);
++	int cpu = (n & 1) ? 2 : 3;
++	processor_t prev = thread_bind(cpu_to_processor(cpu));
++	if (prev != PROCESSOR_NULL) {
++		thread_bind(prev);
++		return;
++	}
++	n = os_atomic_inc_orig(&perf_bound_n, relaxed);
++	thread_block(THREAD_CONTINUE_NULL);	/* migrate now */
++	if (n < 24) {
++		char name[32];
++		proc_selfname(name, sizeof(name));
++		printf("SWEET PERF: GPU thread %u of %s bound to CPU %d (now on %d)\n", n + 1, name, cpu,
++		    cpu_number());
++	}
++}
++
+ void
+ sweet_perf_init(void)
+ {
+diff --git a/iokit/Kernel/arm/SweetGPU.cpp b/iokit/Kernel/arm/SweetGPU.cpp
+index c815a5c..595361c 100644
+--- a/iokit/Kernel/arm/SweetGPU.cpp
++++ b/iokit/Kernel/arm/SweetGPU.cpp
+@@ -46,6 +46,7 @@
+ #include "../../../bsd/dev/sweet_gpu.h"
+ 
+ extern "C" void proc_selfname(char *buf, int size);
++extern "C" void sweet_perf_bind_fast(void);
+ 
+ #define SWEET_GPU_MAX_MAPS      128
+ #define SWEET_GPU_MAX_MAP_BYTES (64ull << 20)
+@@ -514,6 +515,9 @@ SweetGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+ 	if (!sweet_gpu_ready()) {
+ 		return kIOReturnNotReady;
+ 	}
++	if (selector == 13) {           /* submit: its thread onto the perf cluster (0200), before the lock */
++		sweet_perf_bind_fast();
++	}
+ 	IOReturn ret = kIOReturnBadArgument;
+ 	IOLockLock(fLock);
+ 	switch (selector) {
