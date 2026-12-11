@@ -1,0 +1,52 @@
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+index 4ed58f9..795deb5 100644
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -1873,7 +1873,12 @@ gfx_rail(uint32_t mv)
+ 		return false;
+ 	}
+ 	delay(4000);                    /* slew up to 270 mV, then settle */
+-	if (!sweet_pmic_read(GFX_S2, 0x41, &v) || v != vset) {
++	/* Read back up to 5 times: one failed read (0197 boot: vset 0) left the GPU at 300 MHz all session. */
++	for (int i = 0; i < 5 && !(sweet_pmic_read(GFX_S2, 0x41, &v) && v == vset); i++) {
++		delay(1000);
++		v = 0;
++	}
++	if (v != vset) {
+ 		printf("SWEET GPU: S2 vset %u, want %u\n", v, vset);
+ 		return false;
+ 	}
+diff --git a/bsd/dev/sweet_keys.c b/bsd/dev/sweet_keys.c
+index 0c548d1..f984de1 100644
+--- a/bsd/dev/sweet_keys.c
++++ b/bsd/dev/sweet_keys.c
+@@ -232,7 +232,7 @@ static void
+ keys_thread(void *arg, wait_result_t result)
+ {
+ 	static const int code[3] = {KEY_POWER, KEY_VOLUP, KEY_HOME};
+-	int state[3] = {0, 0, 0};
++	int state[3] = {0, 0, 0}, seen[3] = {0, 0, 0};
+ 	unsigned errors = 0;
+ 	(void)arg;
+ 	(void)result;
+@@ -247,8 +247,19 @@ keys_thread(void *arg, wait_result_t result)
+ 		if (!pok && keys_pon_apid != KEYS_NO_APID && (errors++ % 250u) == 0) {
+ 			printf("SWEET KEYS: PON read error arb-status=%#x\n", keys_last_status);
+ 		}
++		/*
++		 * A change counts only when two polls in a row (20 ms apart) agree:
++		 * single-poll KPDPWR glitches, often next to failed PMIC reads
++		 * elsewhere, locked the phone at random (0197 daily, also overnight
++		 * with nobody touching it). A real press lasts far longer.
++		 */
+ 		for (int k = 0; k < 3; ++k) {
+-			if ((k != 0 || pok) && now[k] != state[k]) {
++			if (k == 0 && !pok) {
++				continue;
++			}
++			bool agree = now[k] == seen[k];
++			seen[k] = now[k];
++			if (agree && now[k] != state[k]) {
+ 				state[k] = now[k];
+ 				printf("SWEET KEYS: key=%d down=%d\n", code[k], state[k]);
+ 				sweet_hid_key(code[k], state[k]);

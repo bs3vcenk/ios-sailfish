@@ -24,6 +24,7 @@
 #include <time.h>
 #include <IOSurface/IOSurfaceRef.h>
 #include <mach/vm_page_size.h>
+#include <mach/mach.h>
 #include <mach/mach_time.h>
 #include <libkern/OSCacheControl.h>
 
@@ -1261,12 +1262,95 @@ unpack_row(void)
 	return row;
 }
 
+/* Bytes per pixel of a client upload, 0 if this table does not know the pair. */
+static GLint
+upload_bpp(GLenum format, GLenum type)
+{
+	GLint n;
+	switch (format) {
+	case GL_RGBA: case GL_BGRA_EXT: case GL_RGBA_INTEGER: n = 4; break;
+	case GL_RGB: case GL_RGB_INTEGER: n = 3; break;
+	case GL_LUMINANCE_ALPHA: case GL_RG: case GL_RG_INTEGER: n = 2; break;
+	case GL_LUMINANCE: case GL_ALPHA: case GL_RED: case GL_RED_INTEGER: n = 1; break;
+	default: return 0;
+	}
+	switch (type) {
+	case GL_UNSIGNED_BYTE: case GL_BYTE: return n;
+	case GL_UNSIGNED_SHORT_5_6_5: case GL_UNSIGNED_SHORT_4_4_4_4: case GL_UNSIGNED_SHORT_5_5_5_1: return 2;
+	case GL_HALF_FLOAT: case 0x8d61 /* HALF_FLOAT_OES */: case GL_UNSIGNED_SHORT: case GL_SHORT: return 2 * n;
+	case GL_FLOAT: case GL_UNSIGNED_INT: case GL_INT: return 4 * n;
+	case GL_UNSIGNED_INT_8_8_8_8_REV: case GL_UNSIGNED_INT_2_10_10_10_REV: return 4;
+	default: return 0;
+	}
+}
+
+/* Every page of [p, p + len) mapped readable in this task. */
+static bool
+range_readable(const void *p, size_t len)
+{
+	vm_address_t a = (vm_address_t)p, end = a + len;
+	while (a < end) {
+		vm_address_t r = a;
+		vm_size_t sz = 0;
+		vm_region_basic_info_data_64_t info;
+		mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64;
+		mach_port_t obj = MACH_PORT_NULL;
+		if (vm_region_64(mach_task_self(), &r, &sz, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &cnt,
+		    &obj) != KERN_SUCCESS || r > a || !(info.protection & VM_PROT_READ)) {
+			return false;
+		}
+		a = r + sz;
+	}
+	return true;
+}
+
+/*
+ * backboardd died (SIGSEGV, 0197 daily) in Mesa's copy of a TexImage2D
+ * source: the unpack size reached past the client's buffer. Check the
+ * range first; if it is not all readable, log the call and upload nothing
+ * (the texture keeps its size, its contents are undefined) instead of
+ * taking the compositor down. Returns the pointer to pass on.
+ */
+static const void *
+upload_guard(const char *what, GLsizei width, GLsizei height, GLenum format, GLenum type, const void *pixels)
+{
+	GLint pbo = 0, row = 0, align = 4, skipr = 0, skipp = 0;
+	GLint bpp = upload_bpp(format, type);
+	if (pixels == NULL || width <= 0 || height <= 0 || bpp == 0) {
+		return pixels;
+	}
+	glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &pbo);
+	if (pbo != 0) {
+		return pixels;
+	}
+	glGetIntegerv(GL_UNPACK_ROW_LENGTH, &row);
+	glGetIntegerv(GL_UNPACK_ALIGNMENT, &align);
+	glGetIntegerv(GL_UNPACK_SKIP_ROWS, &skipr);
+	glGetIntegerv(GL_UNPACK_SKIP_PIXELS, &skipp);
+	size_t stride = (size_t)(row > 0 ? row : width) * (size_t)bpp;
+	if (align > 1) {
+		stride = (stride + (size_t)align - 1) / (size_t)align * (size_t)align;
+	}
+	size_t len = stride * (size_t)(skipr + height - 1) + (size_t)(skipp + width) * (size_t)bpp;
+	if (range_readable(pixels, len)) {
+		return pixels;
+	}
+	sweet_drm_log("sweetgl: %s %dx%d fmt %#x type %#x row %d align %d skip %d,%d: %zu bytes at %p not all "
+	    "readable, uploading nothing", what, width, height, format, type, row, align, skipr, skipp, len, pixels);
+	return NULL;
+}
+
 void
 sgl_TexSubImage2D(void *rctx, GLenum target, GLint level, GLint x, GLint y, GLsizei width, GLsizei height,
     GLenum format, GLenum type, const void *pixels)
 {
 	SGL_CUR(rctx);
 	target = SGL_TGT(target);
+	pixels = upload_guard("TexSubImage2D", width, height, format, type, pixels);
+	if (pixels == NULL) {
+		SGL_POST(307);
+		return;
+	}
 	TRACE("TexSubImage2D tex %u level %d at %d,%d %dx%d fmt %#x type %#x row %d", unit_held[active_unit()],
 	    level, x, y, width, height, format, type, unpack_row());
 	glTexSubImage2D(target, level, x, y, width, height, format, type, pixels);
@@ -1288,6 +1372,7 @@ sgl_TexImage2D(void *rctx, GLenum target, GLint level, GLint internalformat, GLs
 	if (format == GL_BGRA_EXT && (internalformat == GL_RGBA || internalformat == GL_RGBA8)) {
 		internalformat = GL_BGRA_EXT;
 	}
+	pixels = upload_guard("TexImage2D", width, height, format, type, pixels);
 	glTexImage2D(target, level, internalformat, width, height, border, format, type, pixels);
 	SGL_POST(301);
 	tex_size_bound(target, level, width, height);
