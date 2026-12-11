@@ -235,7 +235,28 @@ def build(seed=None, qemu=False, highmem=False, pixel1=False):
             ph(),
             ('device_type', cstr('wlan')),
             ('compatible', cstr('wlan-pcie,sailfish')),
-        ])] if pixel1 else []))
+        ]),
+        # Bluetooth (bsd/dev/sailfish_bt.c, QCA6174 ROME on BLSP1 UART2):
+        # bluetoothd exits ("No bluetooth on this device") without a node
+        # named bluetooth with a non-zero local-mac-address; it reads the
+        # transport from transport-encoding (3 = H4BC) and transport-speed.
+        # bluetoothd matches it as an IOService ("Unable to match bluetooth
+        # service in device tree" under /arm-io/uart1, where D20 has it:
+        # only /arm-io's children become nubs here), so directly under
+        # /arm-io; D20's properties, with the address the NVM gives the
+        # controller (Wi-Fi MAC + 1) instead of iBoot's syscfg.
+        node('bluetooth', [
+                ph(),
+                ('device_type', cstr('bluetooth')),
+                ('compatible', cstr('bluetooth,n88')),
+                ('local-mac-address', bytes([0x04, 0xd6, 0xaa, 0x1c, 0x15, 0xf3])),
+                ('transport-encoding', u32(3)),
+                ('transport-speed', u32(115200)),
+                ('vendor-id', u32(0x05ac)),
+                ('product-id', u32(0x12a0)),
+                ('supported-profiles', u32(0x2ffb)),
+                ('coex', u32(2)),
+            ])] if pixel1 else []))
 
     fbcon = node('sweet-fbcon', [
         ph(),

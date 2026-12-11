@@ -1,0 +1,1309 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 161c89e..67f6cb5 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -113,6 +113,7 @@ bsd/dev/sweet_gpu.c			standard
+ bsd/dev/sweet_touch.c			standard
+ bsd/dev/sailfish_wlan.c			standard
+ bsd/dev/sailfish_bt.c			standard
++bsd/dev/sailfish_bt_hci.c			standard
+ bsd/dev/sweet_rpm.c			standard
+ bsd/dev/sweet_rpmh.c			standard
+ bsd/dev/sweet_spmi.c			standard
+diff --git a/bsd/dev/mem.c b/bsd/dev/mem.c
+index 291a546..3203e61 100644
+--- a/bsd/dev/mem.c
++++ b/bsd/dev/mem.c
+@@ -165,7 +165,9 @@ mmioctl(dev_t dev, u_long cmd, __unused caddr_t data,
+ static char sweet_null_names[128];
+ static int sweet_null_parsed;
+ 
+-static bool
++bool sweet_null_tee(char *name, size_t len);       /* also kern_exit.c: exit logging */
++
++bool
+ sweet_null_tee(char *name, size_t len)
+ {
+ 	if (!sweet_null_parsed) {
+diff --git a/bsd/dev/sailfish_bt.c b/bsd/dev/sailfish_bt.c
+index 00dd56f..0d66245 100644
+--- a/bsd/dev/sailfish_bt.c
++++ b/bsd/dev/sailfish_bt.c
+@@ -39,6 +39,7 @@
+ #include <machine/machine_routines.h>
+ #include <pexpert/pexpert.h>
+ #include <pexpert/device_tree.h>
++#include <kern/locks.h>
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ extern vm_map_address_t phystokv(uint64_t pa);
+@@ -49,6 +50,19 @@ extern bool sweet_rpm_ldoa(unsigned ldo, uint32_t uv);
+ 
+ void sailfish_bt_start(void);
+ 
++/* bsd/dev/sailfish_bt_hci.c: the com.apple.uart.bluetooth kernel control for bluetoothd */
++struct bt_hci_ops {
++	bool (*tx)(const uint8_t *pkt, unsigned len);
++	unsigned (*baud)(unsigned requested);
++};
++extern void bt_hci_register(const struct bt_hci_ops *ops, unsigned sk_alias, unsigned log_budget);
++extern void bt_hci_rx_packet(const uint8_t *pkt, unsigned len);
++extern void bt_hci_rx_service(void);
++extern void bt_hci_stats_periodic(bool force);
++
++static LCK_GRP_DECLARE(bt_uart_grp, "sailfish_bt_uart");
++static LCK_MTX_DECLARE(bt_uart_lock, &bt_uart_grp);
++
+ #define BT_PMIC_EN      0x0d2u          /* PM8994 GPIO 19 */
+ #define TLMM_PA         0x01010000u
+ #define GCC_PA          0x00300000u
+@@ -77,6 +91,7 @@ void sailfish_bt_start(void);
+ #define SR_TX_EMPTY     (1u << 3)
+ #define SR_OVERRUN      (1u << 4)
+ #define ISR_TX_READY    (1u << 7)
++#define ISR_RXSTALE     (1u << 3)
+ #define CR_RX_EN        (1u << 0)
+ #define CR_TX_EN        (1u << 2)
+ #define CR_RESET_RX     (1u << 4)
+@@ -92,6 +107,11 @@ void sailfish_bt_start(void);
+ #define CR_RESET_TXRDY  (3u << 8)
+ 
+ static vm_offset_t bt_tlmm, bt_gcc, bt_uart;
++static void bt_rx_arm(void);
++static uint32_t bt_rx_taken;            /* bytes read since the transfer was armed */
++static uint8_t bt_rx_word[4];
++static uint32_t bt_rx_wordn, bt_rx_wordi;  /* bytes of the last word still to hand out */
++
+ static int bt_wait_chan;
+ 
+ static inline uint32_t
+@@ -171,7 +191,8 @@ bt_clocks(void)
+ static void
+ bt_uart_init(void)
+ {
+-	wr(bt_uart, U_IPR, 0x1f | (0x3ff << 7));        /* stale timeout */
++	bt_rx_wordn = bt_rx_wordi = 0;
++	wr(bt_uart, U_IPR, 0x1f);       /* stale after 31 idle character times (2.7 ms at 115200; 0x3ff << 7 more was ~2.8 s: replies came a command late) */
+ 	wr(bt_uart, U_RFWR, 48);
+ 	wr(bt_uart, U_TFWR, 10);
+ 	wr(bt_uart, U_CR, CR_PROTECT_EN);
+@@ -185,11 +206,10 @@ bt_uart_init(void)
+ 	wr(bt_uart, U_MR2, (3u << 4) | (1u << 2));      /* 8 bits, 1 stop, no parity */
+ 	wr(bt_uart, U_MR1, (1u << 7) | (1u << 6) | 40); /* auto RFR at 40 words, CTS flow control */
+ 	wr(bt_uart, U_CSR, 0xff);                       /* clock / 16 */
+-	wr(bt_uart, U_IMR, 0);
++	/* ISR shows only sources enabled here: RX stale (bit 3) must be, or a packet's last partial word waits for the next packet (0194 boot 8). The GIC line stays off: polled. */
++	wr(bt_uart, U_IMR, ISR_RXSTALE);
+ 	wr(bt_uart, U_CR, CR_TX_EN | CR_RX_EN);
+-	wr(bt_uart, U_CR, CR_RESET_STALE);
+-	wr(bt_uart, U_DMRX, 0xffffff);
+-	wr(bt_uart, U_CR, CR_STALE_EN);
++	bt_rx_arm();
+ }
+ 
+ /* One transfer: NCF_TX bytes, packed 4 per TF word. */
+@@ -235,33 +255,79 @@ bt_uart_write(const uint8_t *p, uint32_t n)
+ 	return true;
+ }
+ 
+-/* Bytes received so far, up to max (no waiting). */
++/*
++ * Bytes received so far, up to max (no waiting), as mainline msm_serial's
++ * DM receive path: complete FIFO words while data flows (4 bytes each,
++ * counted), and at a stale event (raw ISR bit 3, the line idle with bytes
++ * in the packing buffer) RX_TOTAL_SNAP says how many bytes arrived since the
++ * transfer was armed: the rest are read and the transfer re-armed. (Forcing
++ * stale on RXFS' packing count raced with arriving bytes: 0194 boot 7 lost
++ * bytes in the middle of the NVM download.)
++ */
++
++static void
++bt_rx_arm(void)
++{
++	bt_rx_taken = 0;
++	wr(bt_uart, U_CR, CR_RESET_STALE);
++	wr(bt_uart, U_DMRX, 0xffffff);
++	wr(bt_uart, U_CR, CR_STALE_EN);
++}
++
+ static uint32_t
+ bt_uart_read(uint8_t *p, uint32_t max)
+ {
++	static uint32_t idle_polls;     /* polls with the same bytes waiting in the packing buffer */
+ 	uint32_t n = 0;
+-	while (n + 4 <= max && (rd(bt_uart, U_SR) & SR_RX_READY)) {
+-		uint32_t w = rd(bt_uart, U_RF);
+-		for (int k = 0; k < 4; k++) {
+-			p[n++] = (uint8_t)(w >> (8 * k));
+-		}
++	while (n < max && bt_rx_wordi < bt_rx_wordn) {
++		p[n++] = bt_rx_word[bt_rx_wordi++];
++	}
++	if (rd(bt_uart, U_SR) & SR_OVERRUN) {
++		printf("SAILFISH BT: rx overrun\n");
++		wr(bt_uart, U_CR, CR_RESET_ERR);
+ 	}
+-	if (n + 4 <= max && !(rd(bt_uart, U_SR) & SR_RX_READY)) {
+-		uint32_t left = (rd(bt_uart, U_RXFS) >> 7) & 7u;
+-		if (left) {
++	bool stale = rd(bt_uart, U_ISR) & ISR_RXSTALE;
++	if (!stale && !(rd(bt_uart, U_SR) & SR_RX_READY)) {
++		/*
++		 * The FIFO empty for two polls: end the transfer ourselves, whether
++		 * or not RXFS admits to bytes in the packing buffer (neither the
++		 * stale timer nor RXFS showed the trailing bytes of 7- and 13-byte
++		 * replies, 0194 boots 11-12); RX_TOTAL_SNAP then counts exactly what
++		 * arrived (0 if nothing: the transfer is just re-armed).
++		 */
++		if (++idle_polls >= 2) {
+ 			wr(bt_uart, U_CR, CR_FORCE_STALE);
+-			uint32_t w = rd(bt_uart, U_RF);
+-			for (uint32_t k = 0; k < left && k < 4; k++) {
+-				p[n++] = (uint8_t)(w >> (8 * k));
++			stale = true;
++		}
++	} else {
++		idle_polls = 0;
++	}
++	uint32_t want = stale ? rd(bt_uart, U_RX_SNAP) - bt_rx_taken : UINT32_MAX;
++	for (int spin = 0; n < max && want > 0 && spin < 1000;) {
++		if (!(rd(bt_uart, U_SR) & SR_RX_READY)) {
++			if (want == UINT32_MAX) {
++				break;
+ 			}
+-			wr(bt_uart, U_CR, CR_RESET_STALE);
+-			wr(bt_uart, U_DMRX, 0xffffff);
+-			wr(bt_uart, U_CR, CR_STALE_EN);
++			spin++;                 /* the forced word is on its way into the FIFO */
++			continue;
++		}
++		uint32_t w = rd(bt_uart, U_RF), k = MIN(4u, want);
++		bt_rx_taken += k;
++		if (want != UINT32_MAX) {
++			want -= k;
++		}
++		for (uint32_t i = 0; i < 4; i++) {
++			bt_rx_word[i] = (uint8_t)(w >> (8 * i));
++		}
++		bt_rx_wordn = k;
++		bt_rx_wordi = 0;
++		while (n < max && bt_rx_wordi < bt_rx_wordn) {
++			p[n++] = bt_rx_word[bt_rx_wordi++];
+ 		}
+ 	}
+-	if (rd(bt_uart, U_SR) & SR_OVERRUN) {
+-		printf("SAILFISH BT: rx overrun\n");
+-		wr(bt_uart, U_CR, CR_RESET_ERR);
++	if (stale && want == 0) {
++		idle_polls = 0;
++		bt_rx_arm();
+ 	}
+ 	return n;
+ }
+@@ -304,7 +370,7 @@ bt_hci(uint16_t op, const uint8_t *param, uint8_t plen, uint8_t *ev, uint32_t ev
+ }
+ 
+ /* Received bytes not yet handed out as packets. */
+-static uint8_t bt_rx[1024];
++static uint8_t bt_rx[4200];             /* an ACL packet is up to 5 + 1021 bytes */
+ static uint32_t bt_rxn;
+ 
+ /* The next complete HCI event (H4 type 4) within ms, into ev; 0 on timeout. Other bytes are logged and dropped. */
+@@ -330,6 +396,12 @@ bt_event(uint8_t *ev, uint32_t max, unsigned ms)
+ 			return MIN(n, max);
+ 		}
+ 		if (bt_ms() >= end) {
++			static unsigned diag;
++			if (bt_rxn && diag++ < 4) {
++				bt_hex("timeout with partial packet", bt_rx, bt_rxn);
++				printf("SAILFISH BT:   sr %#x isr %#x rxfs %#x snap %u taken %u\n", rd(bt_uart, U_SR), rd(bt_uart, U_ISR),
++				    rd(bt_uart, U_RXFS), rd(bt_uart, U_RX_SNAP), bt_rx_taken);
++			}
+ 			return 0;
+ 		}
+ 		uint32_t got = bt_uart_read(bt_rx + bt_rxn, sizeof(bt_rx) - bt_rxn);
+@@ -405,7 +477,8 @@ bt_download(const char *what, const uint8_t *data, uint32_t len)
+ 			continue;
+ 		}
+ 		bool vse = !want_vse, cc = !want_cc;
+-		for (uint64_t end = bt_ms() + 1000; !(vse && cc) && bt_ms() < end;) {
++		/* the last segment is answered after the patch is applied: well over a second for the rampatch */
++		for (uint64_t end = bt_ms() + (last ? 5000 : 1000); !(vse && cc) && bt_ms() < end;) {
+ 			uint32_t n = bt_event(ev, sizeof(ev), 200);
+ 			if (n >= 6 && ev[1] == 0xff) {
+ 				vse = true;
+@@ -492,33 +565,97 @@ bt_nvm_prepare(const uint8_t *src, uint32_t len, const uint8_t bdaddr[6])
+ 	return true;
+ }
+ 
+-static void
+-bt_thread(void *arg, wait_result_t result)
++/* Transmit for the kernel control (socket send path, no HCI lock held). */
++static bool
++bt_ops_tx(const uint8_t *pkt, unsigned len)
+ {
+-	(void)arg;
+-	(void)result;
+-	bt_tlmm = ml_io_map(TLMM_PA, 0x300000);
+-	bt_gcc = ml_io_map(GCC_PA, 0x90000);
+-	bt_uart = ml_io_map(UART_PA, 0x1000);
+-	if (!bt_tlmm || !bt_gcc || !bt_uart) {
+-		printf("SAILFISH BT: MMIO map failed\n");
+-		return;
+-	}
+-	bool s3 = sweet_rpm_smpa(3, 1300000), l30 = sweet_rpm_ldoa(30, 1800000);
+-	uint8_t mode = 0;
+-	(void)sweet_pmic_read(BT_PMIC_EN, 0x40, &mode);
+-	bool en = sweet_pmic_write(BT_PMIC_EN, 0x40, 0x11);     /* digital output, high */
+-	printf("SAILFISH BT: rails S3 1.3 V %s, L30 1.8 V %s; BT_EN mode %#x -> 0x11 %s\n", s3 ? "ok" : "FAILED",
+-	    l30 ? "ok" : "FAILED", mode, en ? "ok" : "WRITE FAILED");
+-	bt_msleep(150);
+-	for (uint32_t g = 41; g <= 44; g++) {
+-		wr(bt_tlmm, 0x1000 * g, 2u << 2);       /* function 2, 2 mA, no pull */
++	lck_mtx_lock(&bt_uart_lock);
++	bool ok = bt_uart_write(pkt, len);
++	lck_mtx_unlock(&bt_uart_lock);
++	return ok;
++}
++
++/* Stays at 115200 for now (the NVM keeps it there); termios speed requests are acknowledged, not applied. */
++static unsigned
++bt_ops_baud(unsigned requested)
++{
++	(void)requested;
++	return 115200;
++}
++
++static const struct bt_hci_ops bt_ops = { bt_ops_tx, bt_ops_baud };
++
++/* Length of the complete H4 packet at p (n bytes buffered), 0 if incomplete, -1 if p[0] is no packet type. */
++static int
++bt_h4_len(const uint8_t *p, uint32_t n)
++{
++	switch (p[0]) {
++	case 4:         /* event: type, code, len */
++		return n < 3 ? 0 : (n >= 3u + p[2] ? (int)(3u + p[2]) : 0);
++	case 2:         /* ACL: type, handle 2, len 2 */
++		return n < 5 ? 0 : (n >= 5u + (p[3] | p[4] << 8) ? (int)(5u + (p[3] | p[4] << 8)) : 0);
++	case 3:         /* SCO: type, handle 2, len 1 */
++		return n < 4 ? 0 : (n >= 4u + p[3] ? (int)(4u + p[3]) : 0);
++	default:
++		return -1;
+ 	}
+-	printf("SAILFISH BT: pins 41-44 cfg %#x %#x %#x %#x\n", rd(bt_tlmm, 0x29000), rd(bt_tlmm, 0x2a000),
+-	    rd(bt_tlmm, 0x2b000), rd(bt_tlmm, 0x2c000));
+-	if (!bt_clocks()) {
+-		return;
++}
++
++/* Controller -> bluetoothd: UART bytes as whole H4 packets into the kernel control, forever. */
++static void
++bt_serve(void)
++{
++	bt_hci_register(&bt_ops, 0, 200);
++	printf("SAILFISH BT: serving com.apple.uart.bluetooth (115200, RTS/CTS)\n");
++	uint64_t next = bt_ms() + 10000;
++	uint32_t dropped = 0, pkts = 0;
++	for (;;) {
++		lck_mtx_lock(&bt_uart_lock);
++		uint32_t got = bt_uart_read(bt_rx + bt_rxn, sizeof(bt_rx) - bt_rxn);
++		lck_mtx_unlock(&bt_uart_lock);
++		bt_rxn += got;
++		for (;;) {
++			if (bt_rxn == 0) {
++				break;
++			}
++			int n = bt_h4_len(bt_rx, bt_rxn);
++			if (n < 0) {
++				if (dropped++ < 16) {
++					printf("SAILFISH BT: RX byte %#04x is no H4 packet type, dropped\n", bt_rx[0]);
++				}
++				memmove(bt_rx, bt_rx + 1, --bt_rxn);
++				continue;
++			}
++			if (n == 0) {
++				if (bt_rxn == sizeof(bt_rx)) {
++					printf("SAILFISH BT: RX packet larger than the buffer, dropped\n");
++					bt_rxn = 0;
++				}
++				break;
++			}
++			bt_hci_rx_packet(bt_rx, (unsigned)n);
++			pkts++;
++			memmove(bt_rx, bt_rx + n, bt_rxn - (uint32_t)n);
++			bt_rxn -= (uint32_t)n;
++		}
++		bt_hci_rx_service();
++		if (bt_ms() >= next) {
++			next += 10000;
++			bt_hci_stats_periodic(false);
++		}
++		if (!got) {
++			bt_msleep(1);
++		}
+ 	}
++}
++
++/*
++ * One bring-up of the controller from reset: UART, HCI Reset, version,
++ * rampatch and NVM, reset, checks. False if the firmware did not load.
++ */
++static bool
++bt_bringup(void)
++{
+ 	bt_uart_init();
+ 	printf("SAILFISH BT: uart sr %#x isr %#x mr1 %#x mr2 %#x rxfs %#x\n", rd(bt_uart, U_SR), rd(bt_uart, U_ISR),
+ 	    rd(bt_uart, U_MR1), rd(bt_uart, U_MR2), rd(bt_uart, U_RXFS));
+@@ -553,7 +690,7 @@ bt_thread(void *arg, wait_result_t result)
+ 	static const uint8_t bdaddr[6] = { 0x04, 0xd6, 0xaa, 0x1c, 0x15, 0xf3 };
+ 	if (!fw || !nv || !bt_nvm_prepare(nv, nvlen, bdaddr)) {
+ 		printf("SAILFISH BT: no firmware in the payload (BT-FW %u bytes, BT-NVM %u bytes)\n", fwlen, nvlen);
+-		return;
++		return false;
+ 	}
+ 	bool ok = bt_download("rampatch", fw, fwlen) && bt_download("NVM", bt_nvm, nvlen);
+ 	printf("SAILFISH BT: firmware download %s\n", ok ? "done" : "FAILED");
+@@ -565,6 +702,51 @@ bt_thread(void *arg, wait_result_t result)
+ 	n = bt_cmd(0x1009, NULL, 0, ev, sizeof(ev));
+ 	bt_hex("Read BD_ADDR ->", ev, n);
+ 	printf("SAILFISH BT: stage 2 done (uart sr %#x)\n", rd(bt_uart, U_SR));
++	return ok;
++}
++
++static void
++bt_thread(void *arg, wait_result_t result)
++{
++	(void)arg;
++	(void)result;
++	bt_tlmm = ml_io_map(TLMM_PA, 0x300000);
++	bt_gcc = ml_io_map(GCC_PA, 0x90000);
++	bt_uart = ml_io_map(UART_PA, 0x1000);
++	if (!bt_tlmm || !bt_gcc || !bt_uart) {
++		printf("SAILFISH BT: MMIO map failed\n");
++		return;
++	}
++	bool s3 = sweet_rpm_smpa(3, 1300000), l30 = sweet_rpm_ldoa(30, 1800000);
++	uint8_t mode = 0;
++	(void)sweet_pmic_read(BT_PMIC_EN, 0x40, &mode);
++	bool en = sweet_pmic_write(BT_PMIC_EN, 0x40, 0x11);     /* digital output, high */
++	printf("SAILFISH BT: rails S3 1.3 V %s, L30 1.8 V %s; BT_EN mode %#x -> 0x11 %s\n", s3 ? "ok" : "FAILED",
++	    l30 ? "ok" : "FAILED", mode, en ? "ok" : "WRITE FAILED");
++	bt_msleep(150);
++	for (uint32_t g = 41; g <= 44; g++) {
++		wr(bt_tlmm, 0x1000 * g, 2u << 2);       /* function 2, 2 mA, no pull */
++	}
++	printf("SAILFISH BT: pins 41-44 cfg %#x %#x %#x %#x\n", rd(bt_tlmm, 0x29000), rd(bt_tlmm, 0x2a000),
++	    rd(bt_tlmm, 0x2b000), rd(bt_tlmm, 0x2c000));
++	if (!bt_clocks()) {
++		return;
++	}
++	bool ok = false;
++	for (int attempt = 0; attempt < 3 && !ok; attempt++) {
++		if (attempt) {
++			/* power-cycle the Bluetooth core and start over */
++			(void)sweet_pmic_write(BT_PMIC_EN, 0x40, 0x10);
++			bt_msleep(100);
++			(void)sweet_pmic_write(BT_PMIC_EN, 0x40, 0x11);
++			bt_msleep(150);
++			printf("SAILFISH BT: bring-up attempt %d after a power cycle\n", attempt + 1);
++		}
++		ok = bt_bringup();
++	}
++	if (ok) {
++		bt_serve();
++	}
+ }
+ 
+ void
+diff --git a/bsd/dev/sailfish_bt_hci.c b/bsd/dev/sailfish_bt_hci.c
+new file mode 100644
+index 0000000..3174e5f
+--- /dev/null
++++ b/bsd/dev/sailfish_bt_hci.c
+@@ -0,0 +1,801 @@
++/*
++ * Adapted for ios-sailfish (Pixel 1, QCA6174 ROME Bluetooth on BLSP1 UART2) from
++ * ry-diffusion/Bergamota bsd/dev/beryllium_bt_hci.c (xnu/patches-11215/0136 + 0239), under
++ * its MIT license:
++ *
++ *   MIT License
++ *   Copyright (c) 2026 Moizes Sousa and the Bergamota contributors
++ *   Copyright (c) 2026 dipa-studio (ios-sweet, the project Bergamota is forked from)
++ *
++ *   Permission is hereby granted, free of charge, to any person obtaining a copy of this
++ *   software and associated documentation files (the "Software"), to deal in the Software
++ *   without restriction, including without limitation the rights to use, copy, modify, merge,
++ *   publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons
++ *   to whom the Software is furnished to do so, subject to the following conditions:
++ *
++ *   The above copyright notice and this permission notice shall be included in all copies or
++ *   substantial portions of the Software.
++ *
++ *   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
++ *   INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR
++ *   PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE
++ *   FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
++ *   OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
++ *   DEALINGS IN THE SOFTWARE.
++ *
++ * Changes for ios-sailfish: board guard and names; every vendor command (OGF 0x3f, the
++ * Broadcom commands of bluetoothd's bcm_vsc.c) is answered here and never reaches the
++ * controller (on Qualcomm the same opcodes are firmware download, baud, NVM access), with
++ * success, the command's first parameter byte echoed and zeros (bcm_vsc.c's sub-opcode
++ * checker matches on that byte); Read/Write Default Erroneous Data Reporting (0x0c5a/0x0c5b)
++ * answered here as well. The chip side is bsd/dev/sailfish_bt.c.
++ */
++/*
++ * Poco F1 (beryllium) Bluetooth HCI transport for iOS userland.
++ *
++ * What bluetoothd (BT_HCI_TRANSPORT=H4BC:POSIX:com.apple.uart.bluetooth,3000000) and BlueTool
++ * open on A11: a PF_SYSTEM / SYSPROTO_CONTROL SOCK_STREAM socket on the kernel control
++ * "com.apple.uart.bluetooth", read and written as a plain H4 byte stream, termios through
++ * get/setsockopt(SYSPROTO_CONTROL, TIOCGETA = 0x40487413 / TIOCSETA = 0x80487414, struct termios).
++ * docs/BT_IOS_TRANSPORT.md has the evidence.
++ *
++ * The chip side lives in bsd/dev/beryllium_wlan.c (power, firmware, UART, in-band sleep). It hands
++ * this file complete, IBS-free H4 packets (bt_hci_rx_packet) and takes complete H4 packets to
++ * transmit (struct bt_hci_ops.tx); this file owns the 64 KiB RX ring, the kctl and the termios
++ * answers. Off by default: only registered by the BT stage when boot-arg bergamotabt=1 and the
++ * controller came up (bergamotawlan=2).
++ *
++ * Lock order: the UART lock (beryllium_wlan.c) is taken before bt.lock; nothing here calls into
++ * the socket layer with either held (ctl_enqueuedata is called with neither).
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/errno.h>
++#include <sys/kern_control.h>
++#include <sys/kpi_mbuf.h>
++#include <kern/locks.h>
++#include <kern/clock.h>
++#include <libkern/libkern.h>
++#include <machine/atomic.h>
++#include <pexpert/pexpert.h>
++
++struct bt_hci_ops {
++	bool (*tx)(const uint8_t *pkt, unsigned len);   /* one complete H4 packet to the UART (wakes the controller) */
++	unsigned (*baud)(unsigned requested);           /* termios speed request: returns the speed in effect */
++};
++
++void bt_hci_register(const struct bt_hci_ops *ops, unsigned sk_alias, unsigned log_budget);
++void bt_hci_rx_packet(const uint8_t *pkt, unsigned len);
++void bt_hci_rx_service(void);
++void bt_hci_stats_periodic(bool force);
++bool bt_hci_connected(void);
++
++#define BT_CTL_NAME     "com.apple.uart.bluetooth"
++#define BT_CTL_NAME_SK  "com.apple.uart.sk.bluetooth"
++#define BT_RING_SIZE    65536u          /* RX ring: 218 ms of a saturated 3 Mbaud line */
++#define BT_RING_MASK    (BT_RING_SIZE - 1)
++#define BT_STAGE_SIZE   4096u           /* bytes per ctl_enqueuedata */
++#define BT_PKT_MAX      4100u           /* 1 + 4 + 4095: enough for ACL (1021 classic / 251 LE) and events */
++#define BT_CTL_RECV     (128u * 1024)
++#define BT_CTL_SEND     (64u * 1024)
++
++#define BT_TIOCGETA     0x40487413u     /* _IOR('t', 19, struct termios), what bluetoothd/BlueTool pass as the option name */
++#define BT_TIOCSETA     0x80487414u     /* _IOW('t', 20, ...) */
++#define BT_TIOCSETAW    0x80487415u
++#define BT_TIOCSETAF    0x80487416u
++#define BT_CRTSCTS      0x30000ul       /* CCTS_OFLOW | CRTS_IFLOW */
++
++/* Darwin LP64 struct termios (72 bytes): tcflag_t / speed_t are unsigned long */
++struct bt_termios {
++	unsigned long c_iflag, c_oflag, c_cflag, c_lflag;
++	unsigned char c_cc[20];
++	unsigned long c_ispeed, c_ospeed;
++};
++_Static_assert(sizeof(struct bt_termios) == 72, "struct termios size");
++
++static LCK_GRP_DECLARE(bt_grp, "sailfish_bt_hci");
++static LCK_MTX_DECLARE(bt_lock, &bt_grp);
++
++static struct {
++	const struct bt_hci_ops *ops;
++	kern_ctl_ref ref[2];
++	unsigned nref;
++	bool up;                        /* ctl registered */
++	bool connected;
++	kern_ctl_ref conn_ref;
++	uint32_t conn_unit;
++	unsigned epoch;                 /* bumped on connect: a flush that raced a reset must not advance rd */
++	uint32_t rd, wr;                /* free-running ring counters */
++	unsigned log_budget;
++	/* TX framer (userland writes are a byte stream; the UART gets whole packets) */
++	uint8_t txb[BT_PKT_MAX];
++	unsigned txn, txtotal;
++	struct bt_termios tio;
++	/* statistics */
++	unsigned ring_peak, rx_pkts, rx_drop_pkts, rx_drop_nc, enq_fail, enq_ok;
++	uint64_t rx_bytes, tx_bytes;
++	unsigned tx_pkts, tx_fail, tx_garbage, tios_get, tios_set, baud_req_ignored;
++	unsigned connects;
++	unsigned last_rx_pkts, last_tx_pkts;
++	unsigned compat, compat_fixed, compat_local, err_budget;       /* bergamotabtcompat; rewritten / kernel-answered commands */
++} bt;
++
++static uint8_t bt_ring[BT_RING_SIZE];
++static uint8_t bt_stage[BT_STAGE_SIZE];         /* only the single consumer (RX thread) uses it */
++
++/* ------------------------------------------------------------ logging */
++
++static const char *
++bt_h4_name(uint8_t t)
++{
++	switch (t) {
++	case 1:  return "cmd";
++	case 2:  return "acl";
++	case 3:  return "sco";
++	case 4:  return "evt";
++	case 5:  return "iso";
++	default: return "???";
++	}
++}
++
++static void
++bt_log_pkt(const char *dir, const uint8_t *p, unsigned n)
++{
++	char hex[3 * 16 + 1];
++	unsigned o = 0, i;
++
++	if (bt.log_budget == 0) {
++		return;
++	}
++	bt.log_budget--;
++	for (i = 0; i < n && i < 16; i++) {
++		o += (unsigned)snprintf(hex + o, sizeof(hex) - o, "%02x ", p[i]);
++	}
++	if (p[0] == 1 && n >= 4) {
++		printf("SAILFISH BT HCI: %s cmd opcode %#06x plen %u (%u bytes): %s\n", dir, p[1] | (p[2] << 8), p[3], n, hex);
++	} else if (p[0] == 4 && n >= 3) {
++		printf("SAILFISH BT HCI: %s evt %#04x plen %u (%u bytes): %s\n", dir, p[1], p[2], n, hex);
++	} else {
++		printf("SAILFISH BT HCI: %s %s (%u bytes): %s\n", dir, bt_h4_name(p[0]), n, hex);
++	}
++}
++
++/* ------------------------------------------------------------ RX: UART -> ring -> socket */
++
++bool
++bt_hci_connected(void)
++{
++	return os_atomic_load(&bt.connected, relaxed);
++}
++
++/*
++ * bluetoothd's HCI init (OI stack) treats any failed command as fatal ("HCI initialization
++ * failed"; with 0238+0239 v2 a SIGABRT in Stack_Init). The WCN3990 answers Command Complete with
++ * status 0x01 (Unknown HCI Command) to commands Apple's Broadcom controllers know: the Broadcom
++ * vendor commands of bluetoothd's bcm_vsc.c (0xfce2, 0xfce9, 0xfd47, 0xfd48 on boot
++ * combo2-0240b-bt0239v2). bergamotabtcompat=1 turns such an answer into success for standard
++ * commands (OGF != 0x3f), =2 (default) also for vendor commands: the reply then has no return
++ * parameters, which bcm_vsc.c's sub-opcode checker accepts (it returns true on an empty reply);
++ * a read that needs its parameters still fails in bluetoothd and shows up in the log. Every rewrite and every other non-zero status is logged (own budget), so the
++ * next missing command shows up even after the packet trace budget is spent.
++ */
++#define BT_COMPAT_PAD   16u             /* parameter bytes in a rewritten Command Complete */
++
++/* First parameter byte of the last few commands sent, by opcode (for rewritten replies). */
++static struct { uint16_t op; uint8_t p0; } bt_last_cmd[8];
++static unsigned bt_last_cmd_next;
++
++static void
++bt_cmd_note(const uint8_t *cmd, unsigned len)
++{
++	const unsigned n = sizeof(bt_last_cmd) / sizeof(bt_last_cmd[0]);
++	unsigned op, i;
++
++	if (len < 4 || cmd[0] != 1) {
++		return;
++	}
++	op = cmd[1] | (cmd[2] << 8);
++	for (i = 0; i < n && bt_last_cmd[i].op != op; i++) {
++	}
++	if (i == n) {                   /* one slot per opcode: the newest command wins */
++		i = bt_last_cmd_next++ % n;
++	}
++	bt_last_cmd[i].op = (uint16_t)op;
++	bt_last_cmd[i].p0 = cmd[3] != 0 && len >= 5 ? cmd[4] : 0;
++}
++
++static unsigned
++bt_cmd_param0(unsigned op)
++{
++	for (unsigned i = 0; i < sizeof(bt_last_cmd) / sizeof(bt_last_cmd[0]); i++) {
++		if (bt_last_cmd[i].op == op) {
++			return bt_last_cmd[i].p0;
++		}
++	}
++	return 0;
++}
++
++/*
++ * Command watchdog. Boot combo6-0244-bt0239v4: the WCN3990 never answered 0xfce9 sub-opcode 1
++ * (Broadcom LE Meta Enable Features, while it answers the other 0xfce9 sub-opcodes with 0x01), and
++ * bluetoothd gave up: "BD_VSC_LE_META_ENA_FEATURES timedout waiting for controller", "Notifying BT
++ * Firmware Crashed", restart reason 3602. A command sent to the controller that gets neither Command
++ * Complete nor Command Status within BT_CMD_WATCHDOG_MS is answered here like a rewritten one
++ * (success, first parameter byte + zeros). Only one command is tracked (bluetoothd keeps one in
++ * flight: Num_HCI_Command_Packets 1); a late real answer just arrives as an extra event.
++ */
++#define BT_CMD_WATCHDOG_MS      800u
++
++static struct {
++	uint16_t op;
++	uint8_t p0;
++	bool on;
++	uint64_t t;             /* mach_absolute_time of the transmit */
++} bt_pend;
++static unsigned bt_watchdog_fired;
++
++static void
++bt_pend_set(const uint8_t *cmd, unsigned len)
++{
++	if (len >= 4 && cmd[0] == 1) {
++		bt_pend.op = (uint16_t)(cmd[1] | (cmd[2] << 8));
++		bt_pend.p0 = cmd[3] != 0 && len >= 5 ? cmd[4] : 0;
++		bt_pend.t = mach_absolute_time();
++		os_atomic_store(&bt_pend.on, true, release);
++	}
++}
++
++static void
++bt_pend_answered(const uint8_t *p, unsigned len)
++{
++	unsigned op;
++
++	if (len < 7 || p[0] != 4 || !os_atomic_load(&bt_pend.on, acquire)) {
++		return;
++	}
++	if (p[1] == 0x0e) {
++		op = p[4] | (p[5] << 8);
++	} else if (p[1] == 0x0f) {
++		op = p[5] | (p[6] << 8);
++	} else {
++		return;
++	}
++	if (op == bt_pend.op) {
++		os_atomic_store(&bt_pend.on, false, relaxed);
++	}
++}
++
++static void
++bt_pend_check(void)
++{
++	uint64_t ns;
++	uint8_t ev[7 + 16];
++	unsigned i;
++
++	if (!bt.compat || !os_atomic_load(&bt_pend.on, acquire)) {
++		return;
++	}
++	absolutetime_to_nanoseconds(mach_absolute_time() - bt_pend.t, &ns);
++	if (ns < (uint64_t)BT_CMD_WATCHDOG_MS * 1000000ull) {
++		return;
++	}
++	os_atomic_store(&bt_pend.on, false, relaxed);
++	ev[0] = 4;
++	ev[1] = 0x0e;
++	ev[2] = 4 + 16;
++	ev[3] = 1;
++	ev[4] = (uint8_t)bt_pend.op;
++	ev[5] = (uint8_t)(bt_pend.op >> 8);
++	ev[6] = 0;
++	ev[7] = bt_pend.p0;
++	for (i = 8; i < sizeof(ev); i++) {
++		ev[i] = 0;
++	}
++	bt_watchdog_fired++;
++	printf("SAILFISH BT HCI: compat: opcode %#06x (OGF %#x OCF %#05x, first parameter %#04x) not answered by the controller "
++	    "within %u ms, answered as success by the kernel (%u so far)\n", bt_pend.op, bt_pend.op >> 10,
++	    bt_pend.op & 0x3ff, bt_pend.p0, BT_CMD_WATCHDOG_MS, bt_watchdog_fired);
++	bt_hci_rx_packet(ev, sizeof(ev));
++}
++
++/*
++ * Commands bluetoothd's init sends unconditionally and fails on when the controller does not list
++ * them (Read Local Supported Commands): { opcode, octet, bit } of the supported-commands mask. They
++ * are answered here with success and never reach the WCN3990. Boot 2026-10-24 combo-0240b-bt0239:
++ * mask octet 18 = 0x83, so bit 3 (Write Default Erroneous Data Reporting) was clear and the OI stack
++ * failed locally: "OI_HCICMD_WriteDefaultErroneousDataReporting (status=628)", "HCI initialization
++ * failed", restart reason 108, without sending the command.
++ */
++static const struct { uint16_t op; uint8_t octet, bit; } bt_local_cmds[] = {
++	{ 0x0c5a, 18, 2 },      /* Read Default Erroneous Data Reporting */
++	{ 0x0c5b, 18, 3 },      /* Write Default Erroneous Data Reporting */
++};
++
++static bool
++bt_hci_local_answer(const uint8_t *cmd, unsigned len)
++{
++	unsigned op, i, plen;
++	uint8_t ev[3 + 4 + 16];
++
++	if (!bt.compat || len < 4 || cmd[0] != 1) {
++		return false;
++	}
++	op = cmd[1] | (cmd[2] << 8);
++	bool vendor = (op >> 10) == 0x3f;
++	for (i = 0; !vendor && i < sizeof(bt_local_cmds) / sizeof(bt_local_cmds[0]); i++) {
++		if (bt_local_cmds[i].op == op) {
++			break;
++		}
++	}
++	if (!vendor && i == sizeof(bt_local_cmds) / sizeof(bt_local_cmds[0])) {
++		return false;
++	}
++	plen = vendor ? 1u + 16u : 1u;          /* status, then the echoed first parameter and zeros */
++	memset(ev, 0, sizeof(ev));
++	ev[0] = 4;
++	ev[1] = 0x0e;                   /* Command Complete */
++	ev[2] = (uint8_t)(3 + plen);
++	ev[3] = 1;                      /* Num_HCI_Command_Packets */
++	ev[4] = cmd[1];
++	ev[5] = cmd[2];
++	ev[6] = 0;                      /* success */
++	if (vendor && len > 4 && cmd[3] > 0) {
++		ev[7] = cmd[4];
++	}
++	bt.compat_local++;
++	if (bt.compat_local <= 64) {
++		printf("SAILFISH BT HCI: compat: opcode %#06x answered by the kernel (not sent to the controller, %u so far)\n",
++		    op, bt.compat_local);
++	}
++	bt_hci_rx_packet(ev, 3u + 3u + plen);
++	return true;
++}
++
++static unsigned
++bt_hci_compat(uint8_t *p, unsigned len)
++{
++	unsigned op, st;
++
++	if (len < 7 || p[0] != 4) {
++		return len;
++	}
++	if (p[1] == 0x0e) {                     /* Command Complete: 04 0e plen ncmd op op status */
++		op = p[4] | (p[5] << 8);
++		st = p[6];
++	} else if (p[1] == 0x0f) {              /* Command Status: 04 0f plen status ncmd op op */
++		op = p[5] | (p[6] << 8);
++		st = p[3];
++	} else {
++		return len;
++	}
++	if (st == 0) {
++		if (bt.compat && p[1] == 0x0e && op == 0x1002 && len >= 7 + 64) {
++			/* Read Local Supported Commands: list the commands answered by bt_hci_local_answer */
++			for (unsigned i = 0; i < sizeof(bt_local_cmds) / sizeof(bt_local_cmds[0]); i++) {
++				uint8_t *b = &p[7 + bt_local_cmds[i].octet];
++				uint8_t was = *b;
++
++				*b |= (uint8_t)(1u << bt_local_cmds[i].bit);
++				printf("SAILFISH BT HCI: compat: supported commands octet %u %#04x -> %#04x (opcode %#06x)\n",
++				    bt_local_cmds[i].octet, was, *b, bt_local_cmds[i].op);
++			}
++		}
++		return len;
++	}
++	if (bt.compat && p[1] == 0x0e && st == 0x0c &&
++	    (op == 0x2006 || op == 0x2007 || op == 0x200a || op == 0x200b || op == 0x200c)) {
++		/*
++		 * Command Disallowed for an LE command that changes or reads state the controller is busy
++		 * with: Set Advertising Parameters / Read Advertising Channel Tx Power / Set Advertising
++		 * Enable / Set Scan Parameters / Set Scan Enable while advertising or scanning. Apple's
++		 * Broadcom firmware accepts these; the WCN3990 follows the spec. Boot combo8: bluetoothd
++		 * sets new scan parameters while its first passive scan runs, gets 0x0c, logs "Could not
++		 * start LE scan (leScanParamsLPCoreCb): STATUS 712" and restarts (reason 712). Answered as
++		 * success, return parameters (if any) kept as they are: the running scan or advertising
++		 * simply keeps its previous parameters.
++		 */
++		p[6] = 0;
++		bt.compat_fixed++;
++		printf("SAILFISH BT HCI: compat: LE opcode %#06x Command Disallowed by the controller, answered as success (%u so far)\n",
++		    op, bt.compat_fixed);
++		return len;
++	}
++	if (bt.compat && p[1] == 0x0e && len == 7 && op != 0 &&
++	    st == 0x01 && ((op >> 10) != 0x3f || bt.compat >= 2)) {
++		/*
++		 * Success instead of Unknown HCI Command (0x01), or Command Disallowed (0x0c) for LE Read
++		 * Advertising Physical Channel Tx Power. bluetoothd's reply parsers read return
++		 * parameters on success: bcm_vsc.c's sub-opcode checker compares the first byte with the
++		 * command's sub-opcode (its first parameter), _BCM_CreateMultiAdvInstParser (0xfd48) reads a
++		 * 1-byte instance, LE 0x2007 a 1-byte Tx power; the generic status-only parser ignores the
++		 * rest. So the reply carries the command's first parameter byte followed by zeros
++		 * (BT_COMPAT_PAD bytes in all). Boot combo5-0243-bt0239v3: an empty success for 0xfd48
++		 * tripped "ByteStream_NumReadBytesAvail(*pBs) >= 1" (abort in bcm_vsc.c:827).
++		 */
++		/*
++		 * The sub-opcode byte must be the one of the command this answers: bcm_vsc.c matches
++		 * 0xfce9/0xfd23 replies to their pending command by it. Combo7: an older 0xfce9 entry gave
++		 * 0x32 instead of 0x01 for LE Meta Enable Features, its completion never ran and
++		 * bluetoothd restarted after 15 s ("timedout waiting for controller", reason 3602).
++		 */
++		unsigned i, p0 = op == bt_pend.op ? bt_pend.p0 : bt_cmd_param0(op);
++
++		p[2] = 4 + BT_COMPAT_PAD;
++		p[6] = 0;
++		p[7] = (uint8_t)p0;
++		for (i = 1; i < BT_COMPAT_PAD; i++) {
++			p[7 + i] = 0;
++		}
++		bt.compat_fixed++;
++		printf("SAILFISH BT HCI: compat: opcode %#06x (OGF %#x OCF %#05x) status %#04x from the controller, answered as success "
++		    "with %u parameter bytes (first %#04x) (%u so far)\n", op, op >> 10, op & 0x3ff, st, BT_COMPAT_PAD, p0,
++		    bt.compat_fixed);
++		return 7 + BT_COMPAT_PAD;
++	}
++	if (bt.err_budget) {
++		bt.err_budget--;
++		printf("SAILFISH BT HCI: %s for opcode %#06x (OGF %#x OCF %#05x): status %#04x\n",
++		    p[1] == 0x0e ? "Command Complete" : "Command Status", op, op >> 10, op & 0x3ff, st);
++	}
++	return len;
++}
++
++/* Called by the UART RX path (under the UART lock) with one complete, IBS-free H4 packet. */
++void
++bt_hci_rx_packet(const uint8_t *pkt, unsigned len)
++{
++	uint8_t ev[3 + 255];
++	unsigned used, i;
++
++	if (!os_atomic_load(&bt.connected, relaxed)) {
++		bt.rx_drop_nc++;
++		return;
++	}
++	if (pkt[0] == 4 && len >= 7 && len <= 3 + 255 && (pkt[1] == 0x0e || pkt[1] == 0x0f)) {
++		bt_pend_answered(pkt, len);
++		/* Command Complete / Status: bt_hci_compat may rewrite it (and make it longer) */
++		for (i = 0; i < len; i++) {
++			ev[i] = pkt[i];
++		}
++		len = bt_hci_compat(ev, len);
++		pkt = ev;
++	}
++	lck_mtx_lock(&bt_lock);
++	used = bt.wr - bt.rd;
++	if (BT_RING_SIZE - used < len) {
++		bt.rx_drop_pkts++;              /* whole packets only: the H4 framing must survive */
++		lck_mtx_unlock(&bt_lock);
++		return;
++	}
++	for (i = 0; i < len; i++) {
++		bt_ring[(bt.wr + i) & BT_RING_MASK] = pkt[i];
++	}
++	bt.wr += len;
++	if (used + len > bt.ring_peak) {
++		bt.ring_peak = used + len;
++	}
++	bt.rx_pkts++;
++	bt.rx_bytes += len;
++	bt_log_pkt("RX", pkt, len);
++	lck_mtx_unlock(&bt_lock);
++}
++
++/*
++ * Called by the RX thread every iteration, without the UART lock. Moves ring bytes into the
++ * socket. A full socket buffer (userland slow) is plain flow control: the bytes stay in the
++ * ring and the next call retries; if the ring itself fills, whole packets are dropped above.
++ */
++void
++bt_hci_rx_service(void)
++{
++	bt_pend_check();
++	for (unsigned loops = 0; loops < 16; loops++) {
++		kern_ctl_ref ref;
++		uint32_t unit, rd;
++		unsigned n, ep, i;
++		errno_t err;
++
++		lck_mtx_lock(&bt_lock);
++		if (!bt.connected) {
++			lck_mtx_unlock(&bt_lock);
++			return;
++		}
++		ref = bt.conn_ref;
++		unit = bt.conn_unit;
++		ep = bt.epoch;
++		rd = bt.rd;
++		n = bt.wr - rd;
++		if (n > BT_STAGE_SIZE) {
++			n = BT_STAGE_SIZE;
++		}
++		for (i = 0; i < n; i++) {
++			bt_stage[i] = bt_ring[(rd + i) & BT_RING_MASK];
++		}
++		lck_mtx_unlock(&bt_lock);
++		if (n == 0) {
++			return;
++		}
++		err = ctl_enqueuedata(ref, unit, bt_stage, n, 0);
++		if (err != 0) {
++			bt.enq_fail++;          /* ENOBUFS: socket buffer full, retry next round */
++			return;
++		}
++		bt.enq_ok++;
++		lck_mtx_lock(&bt_lock);
++		if (bt.epoch == ep) {
++			bt.rd = rd + n;
++		}
++		lck_mtx_unlock(&bt_lock);
++	}
++}
++
++/* ------------------------------------------------------------ TX: socket -> H4 framer -> UART */
++
++static unsigned
++bt_tx_hdrlen(uint8_t type)
++{
++	switch (type) {
++	case 1:  return 3;      /* opcode, plen */
++	case 2:  return 4;      /* handle, dlen16 */
++	case 3:  return 3;      /* handle, dlen8 */
++	case 5:  return 4;      /* handle, dlen14 */
++	default: return 0;
++	}
++}
++
++static unsigned
++bt_tx_paylen(const uint8_t *p)
++{
++	switch (p[0]) {
++	case 1:  return p[3];
++	case 2:  return p[3] | (p[4] << 8);
++	case 3:  return p[3];
++	default: return (p[3] | (p[4] << 8)) & 0x3fff;
++	}
++}
++
++static void
++bt_tx_feed(const uint8_t *p, size_t n)
++{
++	for (size_t i = 0; i < n; i++) {
++		uint8_t b = p[i];
++
++		if (bt.txn == 0) {
++			if (bt_tx_hdrlen(b) == 0) {
++				if (bt.tx_garbage++ < 8) {
++					printf("SAILFISH BT HCI: TX: byte %#04x is not an H4 packet type, dropped\n", b);
++				}
++				continue;
++			}
++			bt.txtotal = 0;
++		}
++		bt.txb[bt.txn++] = b;
++		if (bt.txtotal == 0 && bt.txn == 1 + bt_tx_hdrlen(bt.txb[0])) {
++			bt.txtotal = bt.txn + bt_tx_paylen(bt.txb);
++			if (bt.txtotal > sizeof(bt.txb)) {
++				printf("SAILFISH BT HCI: TX: %s packet of %u bytes does not fit, dropped\n", bt_h4_name(bt.txb[0]),
++				    bt.txtotal);
++				bt.txn = bt.txtotal = 0;
++				continue;
++			}
++		}
++		if (bt.txtotal != 0 && bt.txn == bt.txtotal) {
++			bt_log_pkt("TX", bt.txb, bt.txn);
++			bt_cmd_note(bt.txb, bt.txn);
++			if (bt_hci_local_answer(bt.txb, bt.txn)) {
++				bt.tx_pkts++;
++			} else if ((bt_pend_set(bt.txb, bt.txn), bt.ops->tx(bt.txb, bt.txn))) {
++				bt.tx_pkts++;
++				bt.tx_bytes += bt.txn;
++			} else {
++				bt.tx_fail++;
++				printf("SAILFISH BT HCI: TX: UART transmit of a %s packet (%u bytes) failed\n",
++				    bt_h4_name(bt.txb[0]), bt.txn);
++			}
++			bt.txn = bt.txtotal = 0;
++		}
++	}
++}
++
++static errno_t
++bt_ctl_send(kern_ctl_ref ref, u_int32_t unit, void *unitinfo, mbuf_t m, int flags)
++{
++#pragma unused(ref, unit, unitinfo, flags)
++	mbuf_t seg;
++
++	for (seg = m; seg != NULL; seg = mbuf_next(seg)) {
++		size_t len = mbuf_len(seg);
++		if (len != 0) {
++			bt_tx_feed((const uint8_t *)mbuf_data(seg), len);
++		}
++	}
++	mbuf_freem(m);
++	return 0;
++}
++
++/* ------------------------------------------------------------ connect / disconnect / termios */
++
++static errno_t
++bt_ctl_connect(kern_ctl_ref ref, struct sockaddr_ctl *sac, void **unitinfo)
++{
++	lck_mtx_lock(&bt_lock);
++	if (bt.connected) {
++		lck_mtx_unlock(&bt_lock);
++		printf("SAILFISH BT HCI: connect refused: already connected (unit %u)\n", bt.conn_unit);
++		return EBUSY;
++	}
++	bt.connected = true;
++	bt.conn_ref = ref;
++	bt.conn_unit = sac->sc_unit;
++	bt.rd = bt.wr = 0;
++	bt.epoch++;
++	bt.txn = bt.txtotal = 0;
++	bt.connects++;
++	lck_mtx_unlock(&bt_lock);
++	*unitinfo = &bt;
++	printf("SAILFISH BT HCI: client connected (ctl id %u unit %u)\n", sac->sc_id, sac->sc_unit);
++	return 0;
++}
++
++static errno_t
++bt_ctl_disconnect(kern_ctl_ref ref, u_int32_t unit, void *unitinfo)
++{
++#pragma unused(ref, unitinfo)
++	lck_mtx_lock(&bt_lock);
++	if (bt.connected && bt.conn_unit == unit) {
++		bt.connected = false;
++		bt.rd = bt.wr = 0;
++		bt.epoch++;
++		bt.txn = bt.txtotal = 0;
++	}
++	lck_mtx_unlock(&bt_lock);
++	printf("SAILFISH BT HCI: client disconnected (unit %u)\n", unit);
++	bt_hci_stats_periodic(true);
++	return 0;
++}
++
++static errno_t
++bt_ctl_setopt(kern_ctl_ref ref, u_int32_t unit, void *unitinfo, int opt, void *data, size_t len)
++{
++#pragma unused(ref, unit, unitinfo)
++	switch ((unsigned)opt) {
++	case BT_TIOCSETA:
++	case BT_TIOCSETAW:
++	case BT_TIOCSETAF: {
++		struct bt_termios t;
++		unsigned actual;
++
++		if (data == NULL || len != sizeof(t)) {
++			return EINVAL;
++		}
++		memcpy(&t, data, sizeof(t));
++		bt.tios_set++;
++		/*
++		 * The controller's speed was fixed by the vendor baud command during the firmware
++		 * step (3 Mbaud, HW flow control). Accept whatever userland asks for, keep the line as
++		 * it is and answer with the speed really in effect (the get returns it too).
++		 */
++		actual = bt.ops->baud((unsigned)t.c_ospeed);
++		if (t.c_ospeed != actual && bt.baud_req_ignored++ < 8) {
++			printf("SAILFISH BT HCI: termios set: requested %lu baud, line stays at %u\n", t.c_ospeed, actual);
++		}
++		if (!(t.c_cflag & BT_CRTSCTS) && bt.baud_req_ignored < 8) {
++			printf("SAILFISH BT HCI: termios set: hardware flow control off requested, kept on\n");
++		}
++		if (bt.tios_set <= 4) {
++			printf("SAILFISH BT HCI: termios set (opt %#x): iflag %#lx oflag %#lx cflag %#lx lflag %#lx speed %lu/%lu\n",
++			    (unsigned)opt, t.c_iflag, t.c_oflag, t.c_cflag, t.c_lflag, t.c_ispeed, t.c_ospeed);
++		}
++		t.c_ispeed = t.c_ospeed = actual;
++		t.c_cflag |= BT_CRTSCTS;
++		bt.tio = t;
++		return 0;
++	}
++	default:
++		return ENOTSUP;
++	}
++}
++
++static errno_t
++bt_ctl_getopt(kern_ctl_ref ref, u_int32_t unit, void *unitinfo, int opt, void *data, size_t *len)
++{
++#pragma unused(ref, unit, unitinfo)
++	if ((unsigned)opt != BT_TIOCGETA) {
++		return ENOTSUP;
++	}
++	if (data == NULL) {
++		*len = sizeof(bt.tio);
++		return 0;
++	}
++	if (*len < sizeof(bt.tio)) {
++		return EINVAL;
++	}
++	bt.tio.c_ispeed = bt.tio.c_ospeed = bt.ops->baud(0);
++	bt.tio.c_cflag |= BT_CRTSCTS;
++	memcpy(data, &bt.tio, sizeof(bt.tio));
++	*len = sizeof(bt.tio);
++	if (bt.tios_get++ < 4) {
++		printf("SAILFISH BT HCI: termios get: speed %lu cflag %#lx\n", bt.tio.c_ospeed, bt.tio.c_cflag);
++	}
++	return 0;
++}
++
++/* ------------------------------------------------------------ statistics */
++
++void
++bt_hci_stats_periodic(bool force)
++{
++	if (!bt.up) {
++		return;
++	}
++	if (!force && bt.last_rx_pkts == bt.rx_pkts && bt.last_tx_pkts == bt.tx_pkts) {
++		return;
++	}
++	bt.last_rx_pkts = bt.rx_pkts;
++	bt.last_tx_pkts = bt.tx_pkts;
++	printf("SAILFISH BT HCI: HCI: rx %u pkts / %llu B (ring peak %u of %u B, dropped %u pkts full + %u not connected, "
++	    "socket full %u of %u enqueues), tx %u pkts / %llu B (%u failed, %u garbage), connects %u\n",
++	    bt.rx_pkts, bt.rx_bytes, bt.ring_peak, BT_RING_SIZE, bt.rx_drop_pkts, bt.rx_drop_nc, bt.enq_fail,
++	    bt.enq_fail + bt.enq_ok, bt.tx_pkts, bt.tx_bytes, bt.tx_fail, bt.tx_garbage, bt.connects);
++}
++
++/* ------------------------------------------------------------ registration */
++
++static errno_t
++bt_reg_one(const char *name, kern_ctl_ref *out)
++{
++	struct kern_ctl_reg r;
++
++	bzero(&r, sizeof(r));
++	strlcpy(r.ctl_name, name, sizeof(r.ctl_name));
++	r.ctl_flags = CTL_FLAG_REG_SOCK_STREAM;         /* not privileged: bluetoothd and BlueTool run as mobile */
++	r.ctl_sendsize = BT_CTL_SEND;
++	r.ctl_recvsize = BT_CTL_RECV;
++	r.ctl_connect = bt_ctl_connect;
++	r.ctl_disconnect = bt_ctl_disconnect;
++	r.ctl_send = bt_ctl_send;
++	r.ctl_setopt = bt_ctl_setopt;
++	r.ctl_getopt = bt_ctl_getopt;
++	return ctl_register(&r, out);
++}
++
++void
++bt_hci_register(const struct bt_hci_ops *ops, unsigned sk_alias, unsigned log_budget)
++{
++	errno_t err;
++
++	if (bt.up) {
++		return;
++	}
++	bt.ops = ops;
++	bt.log_budget = log_budget;
++	bt.compat = 2;
++	bt.err_budget = 64;
++	(void)PE_parse_boot_argn("sailfishbtcompat", &bt.compat, sizeof(bt.compat));
++	printf("SAILFISH BT HCI: compat %u (unknown commands answered as success: %s)\n", bt.compat,
++	    bt.compat >= 2 ? "standard and Broadcom vendor" : bt.compat ? "standard only" : "off");
++	/* raw mode as bluetoothd would set it (cfmakeraw, 8N1, hw flow control); the speed is filled in on get */
++	bt.tio.c_cflag = 0x38B00ul;
++	bt.tio.c_ispeed = bt.tio.c_ospeed = ops->baud(0);
++	err = bt_reg_one(BT_CTL_NAME, &bt.ref[0]);
++	printf("SAILFISH BT HCI: kernel control %s registered: %d\n", BT_CTL_NAME, (int)err);
++	if (err != 0) {
++		return;
++	}
++	bt.nref = 1;
++	bt.up = true;
++	if (sk_alias) {
++		/*
++		 * Same stream under the Skywalk name. bluetoothd would still need the IOAOSSKY* socket
++		 * options for it (not implemented), so this is only useful for plain-socket clients.
++		 */
++		err = bt_reg_one(BT_CTL_NAME_SK, &bt.ref[1]);
++		printf("SAILFISH BT HCI: kernel control %s registered: %d\n", BT_CTL_NAME_SK, (int)err);
++		if (err == 0) {
++			bt.nref = 2;
++		}
++	}
++}
++
++#endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index ece474b..6fefee1 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -486,11 +486,56 @@ sweet_exec_denied(const char *name)
+  * without editing launchd.plist on the phone). Several NAME:... entries
+  * are separated by ';'.
+  */
++static int
++sweet_exec_add_env(struct image_params *imgp, int ptr_size, const char *base, const char *var)
++{
++	int error = exec_add_user_string(imgp, CAST_USER_ADDR_T(var), UIO_SYSSPACE, TRUE);
++	if (error) {
++		return error;
++	}
++	if (imgp->ip_argspace < ptr_size) {
++		return E2BIG;
++	}
++	imgp->ip_argspace -= ptr_size;
++	imgp->ip_envc++;
++	printf("SWEET ENV: %s += %s\n", base, var);
++	return 0;
++}
++
+ static int
+ sweet_exec_env(struct image_params *imgp, int ptr_size)
+ {
+ 	static char spec[512];
+ 	static int state;       /* 0 not parsed, 1 none, 2 set */
++	static int bt = -1;
++	if (bt < 0) {
++		bt = 0;
++		(void)PE_parse_boot_argn("sailfishbt", &bt, sizeof(bt));
++	}
++	if (bt) {
++		/*
++		 * sailfishbt: bluetoothd reaches the controller through the kernel control
++		 * com.apple.uart.bluetooth (bsd/dev/sailfish_bt_hci.c), H4 with BlueCore-style
++		 * framing ("H4BC"); the value has ':' and ',' so it cannot go through sweetenv.
++		 */
++		const char *bpath = imgp->ip_strings + strlen("executable_path="), *bbase = bpath;
++		for (const char *c = bpath; *c; c++) {
++			if (*c == '/') {
++				bbase = c + 1;
++			}
++		}
++		if (strcmp(bbase, "bluetoothd") == 0) {
++			int error = sweet_exec_add_env(imgp, ptr_size, bbase, "BT_HCI_TRANSPORT=H4BC:POSIX:com.apple.uart.bluetooth,115200");
++			if (error) {
++				return error;
++			}
++			/* its os_log to stderr as well (with sweetnull=...,bluetoothd: into the kernel log) */
++			error = sweet_exec_add_env(imgp, ptr_size, bbase, "OS_ACTIVITY_DT_MODE=1");
++			if (error) {
++				return error;
++			}
++		}
++	}
+ 	if (state == 0) {
+ 		state = PE_parse_boot_argn("sweetenv", spec, sizeof(spec)) && spec[0] ? 2 : 1;
+ 	}
+diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
+index fde499c..faf9326 100644
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -1494,6 +1494,19 @@ exit_with_reason(proc_t p, int rv, int *retval, boolean_t thread_can_terminate,
+ 	ut = get_bsdthread_info(self);
+ 	(void)retval;
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	{
++		/* processes in sweetnull (their stdout/stderr teed to the kernel log): how they end */
++		extern bool sweet_null_tee(char *name, size_t len);
++		char nm[64];
++		if (p == current_proc() && sweet_null_tee(nm, sizeof(nm))) {
++			printf("EXIT %s[%d] rv %#x (exit %d, signal %d) jetsam %#x reason ns %u code %#llx\n", p->p_comm,
++			    proc_getpid(p), rv, WIFEXITED(rv) ? WEXITSTATUS(rv) : -1, WIFSIGNALED(rv) ? WTERMSIG(rv) : 0,
++			    jetsam_flags, exit_reason ? exit_reason->osr_namespace : 0, exit_reason ? exit_reason->osr_code : 0ULL);
++		}
++	}
++#endif
++
+ 	/*
+ 	 * The parameter list of audit_syscall_exit() was augmented to
+ 	 * take the Darwin syscall number as the first parameter,
