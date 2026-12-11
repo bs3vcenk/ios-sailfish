@@ -1,0 +1,79 @@
+# standard run 3 (std2 + cpubench at nominal clocks and while the touch boost is on): settled system; home swipes, Settings fling + drag scroll (as std1), then
+# screens with framebuffer-reading effects for screenshots: Control Center, Spotlight, App Library
+wait 150000
+shot
+key 3 100
+wait 2000
+key 3 100
+wait 5000
+shot
+stat settle
+cpubench
+trace 1
+mark 1
+repeat 6
+swipe 620 700 130 700 250
+wait 1000
+swipe 130 700 620 700 250
+wait 1000
+end
+trace 0
+stat home-swipes
+dump
+swipe 620 700 130 700 250
+cpubench
+swipe 130 700 620 700 250
+wait 1500
+stat cpubench
+tap 460 1000
+wait 5000
+shot
+stat settings-open
+trace 1
+mark 2
+repeat 4
+swipe 375 1000 375 400 200
+wait 1200
+end
+repeat 4
+swipe 375 400 375 1000 200
+wait 1200
+end
+mark 3
+repeat 2
+drag 375 1100 375 300 1500 100
+wait 400
+drag 375 300 375 1100 1500 100
+wait 400
+end
+trace 0
+stat settings-scroll
+dump
+shot
+key 3 100
+wait 2500
+stat go-home
+swipe 375 1333 375 600 300
+wait 2500
+shot
+key 3 100
+wait 2000
+stat control-center
+swipe 375 400 375 900 300
+wait 2500
+shot
+key 3 100
+wait 2000
+stat spotlight
+swipe 620 700 130 700 250
+wait 1200
+swipe 620 700 130 700 250
+wait 2500
+shot
+swipe 130 700 620 700 250
+wait 1200
+swipe 130 700 620 700 250
+wait 2000
+stat app-library
+shot
+fastboot

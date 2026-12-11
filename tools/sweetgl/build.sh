@@ -7,8 +7,8 @@
 set -e
 H=$(cd "$(dirname "$0")" && pwd)
 R=$H/../..
-M=$R/research/mesa
-B=$R/research/mesa-ios
+M=${SWEET_MESA_SRC:-$R/research/mesa}
+B=${SWEET_MESA_BUILD:-$R/research/mesa-ios}
 export DEVELOPER_DIR=$R/research/xcode15/Xcode.app/Contents/Developer
 export PATH=$R/research/tools/venv/bin:$R/research/tools/bin:$PATH
 LIBS="src/mesa/libmesa.a src/gallium/auxiliary/libgallium.a

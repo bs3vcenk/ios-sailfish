@@ -18,6 +18,7 @@
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <pthread.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -59,8 +60,76 @@ struct sgl_image {
 
 __thread void *sgl_current;
 int sgl_check_errors;
+static uint64_t wrap_refused;          /* IOSurface wrap calls answered here (sgl_wrap_client_image) */
+/* what CA asked for since the last flush_stats line (10 s): see flush_stats */
+static struct {
+	uint64_t draws, uploads, upload_bytes, copies, copy_bytes, barriers, fbfetch, fbfetch_skipped, fbo_binds, clears,
+	    surf_binds, surf_imports, boxes;
+} st;
 static int trace_left;          /* SWEETGL_TRACE=1: this many trace lines */
 static bool dump_shaders;       /* SWEETGL_TRACE=1: every shader source, no limit */
+
+/*
+ * SWEETGL_BLOG=N (and SWEETGL_BLOG_AFTER=seconds since start): for the next N
+ * frames (flush to flush) with at least 4 barriers, one log record of what CA
+ * did in order: bF bind framebuffer F, c clear, dN N draws without a barrier,
+ * X(...) a draw behind a feedback barrier, F(...) one behind a framebuffer
+ * fetch barrier, with program, framebuffer, its texture and the scissor box
+ * (s) or, scissor off, the viewport (v).
+ */
+static int blog_left;
+static unsigned blog_every = 1;         /* SWEETGL_BLOG_EVERY: one frame in this many */
+static uint64_t blog_after;
+static char blog[7000];
+static size_t blog_n;
+static unsigned blog_run, blog_barriers, blog_draws;
+
+static void
+blog_add(const char *fmt, ...)
+{
+	va_list ap;
+	if (blog_left <= 0 || blog_n > sizeof(blog) - 96) {
+		return;
+	}
+	if (blog_run) {
+		blog_n += (size_t)snprintf(blog + blog_n, sizeof(blog) - blog_n, "d%u ", blog_run);
+		blog_run = 0;
+	}
+	va_start(ap, fmt);
+	blog_n += (size_t)vsnprintf(blog + blog_n, sizeof(blog) - blog_n, fmt, ap);
+	va_end(ap);
+}
+
+static void
+blog_barrier(char kind, GLint prog, GLint fb, GLint att)
+{
+	GLint b[4] = {0};
+	if (blog_left <= 0) {
+		return;
+	}
+	GLboolean on = glIsEnabled(GL_SCISSOR_TEST);
+	glGetIntegerv(on ? GL_SCISSOR_BOX : GL_VIEWPORT, b);
+	blog_barriers++;
+	blog_add("%c(p%d f%d t%d %c%d,%d,%dx%d) ", kind, prog, fb, att, on ? 's' : 'v', b[0], b[1], b[2], b[3]);
+}
+
+static void
+blog_frame(void)
+{
+	static unsigned frame;
+	frame++;
+	static unsigned eligible;
+	if (blog_left > 0 && blog_barriers >= 4 && mach_absolute_time() >= blog_after && eligible++ % blog_every == 0) {
+		blog_add("");
+		sweet_drm_log("sweetgl: blog frame %u: %u draws, %u barriers, %zu bytes", frame, blog_draws, blog_barriers, blog_n);
+		for (size_t i = 0; i < blog_n; i += 360) {
+			sweet_drm_log("sweetgl: blog  %.360s", blog + i);
+		}
+		blog_left--;
+	}
+	blog_n = 0;
+	blog_run = blog_barriers = blog_draws = 0;
+}
 
 #define TRACE(...) do { if (trace_left > 0) { trace_left--; sweet_drm_log("sweetgl: trace " __VA_ARGS__); } } while (0)
 
@@ -657,6 +726,7 @@ trace_empty_samplers(GLint prog)
 }
 
 extern void _mesa_TextureBarrierNV(void);
+static void dirty_clear(void);
 
 /*
  * CA reads the destination by sampling the texture it is rendering into
@@ -705,7 +775,10 @@ feedback_barrier(GLint prog)
 	for (int u = 0; u < 15; u++) {
 		if ((prog_units[prog] & 1u << u) && unit_held[u] == (GLuint)att) {
 			WTRACE("feedback: prog %d samples fb %d's texture %d on unit %d: barrier", prog, fb, att, u);
+			st.barriers++;
+			blog_barrier('X', prog, fb, att);
 			_mesa_TextureBarrierNV();
+			dirty_clear();
 			return;
 		}
 	}
@@ -932,6 +1005,219 @@ trace_vertex_color(GLint prog, GLenum itype, const void *indices, GLint first)
 static void trace_region(const char *when);
 static void trace_draw_state(GLint prog, GLenum mode, GLsizei count);
 
+/*
+ * Which pixels have draws Mesa has not flushed yet (SWEETGL_FBTRACK=1).
+ *
+ * A framebuffer fetch draw reads the framebuffer's texture, so what it reads
+ * must be in memory: the barrier before it flushes every batch (a GPU submit,
+ * ~1 ms of CPU; the home screen took one per icon label, 5-12 a frame).
+ * Only the pixels the draw covers matter. So every draw's window bounding
+ * box is kept per colour attachment since the last flush, and a fetch draw
+ * takes the barrier only if its own box meets one of them.
+ *
+ * The box comes from the vertices: CA's vertex shaders all end in
+ * gl_Position = vertex_matrix * vertex_position, client arrays. Anything
+ * this code cannot follow (no such uniform or attribute, a buffer object,
+ * w <= 0, too many vertices) counts as the whole target, and calls that
+ * write without passing here mark everything (sgl_dirty_all): errors are
+ * on the side of the barrier.
+ * ponytail: 64 boxes, then everything; FBOs and textures shadowed by name.
+ */
+struct sgl_box {
+	int x0, y0, x1, y1;
+};
+#define FB_MAX 1024
+static GLuint cur_fb;                   /* GL_FRAMEBUFFER / GL_DRAW_FRAMEBUFFER binding */
+static GLuint fb_tex[FB_MAX];           /* colour attachment 0 when it is a texture */
+static bool fb_known[FB_MAX];
+static int fbtrack = 1;                 /* SWEETGL_FBTRACK=0 turns the tracking off */
+static int nofinish;                    /* SWEETGL_NOFINISH */
+#define DIRTY_MAX 64
+static struct {
+	GLuint tex;                     /* 0: target not known, meets every target */
+	struct sgl_box b;
+} dirty[DIRTY_MAX];
+static int n_dirty;
+static bool dirty_all;
+static unsigned dirty_no[DIRTY_MAX];    /* SWEETGL_BLOG: the frame's draw number and draw_box result of each box */
+static int8_t dirty_why[DIRTY_MAX];
+static int box_why;                     /* draw_box: 0 from the vertices, else why it is the whole clip box */
+static void *track_ctx;                 /* the context the shadows describe */
+static struct {
+	int8_t known;
+	GLint pos, mtx;
+} pinfo[PROG_MAX];
+static const struct sgl_box box_all = {-32768, -32768, 32767, 32767};
+
+void
+sgl_dirty_all(void)
+{
+	dirty_all = true;
+	n_dirty = 0;
+	if (cur_fb < FB_MAX) {
+		fb_known[cur_fb] = false;       /* its attachment may have changed too */
+	}
+}
+
+static void
+dirty_clear(void)
+{
+	dirty_all = false;
+	n_dirty = 0;
+}
+
+static GLuint
+dirty_target(void)
+{
+	return cur_fb < FB_MAX && fb_known[cur_fb] ? fb_tex[cur_fb] : 0;
+}
+
+static void
+dirty_add(GLuint tex, const struct sgl_box *b)
+{
+	if (dirty_all || b->x0 >= b->x1 || b->y0 >= b->y1) {
+		return;
+	}
+	/* the same or a covering box is there already (redraws of one rect) */
+	for (int i = n_dirty - 1; i >= 0 && i >= n_dirty - 4; i--) {
+		if (dirty[i].tex == tex && dirty[i].b.x0 <= b->x0 && dirty[i].b.y0 <= b->y0 && dirty[i].b.x1 >= b->x1 &&
+		    dirty[i].b.y1 >= b->y1) {
+			return;
+		}
+	}
+	if (n_dirty == DIRTY_MAX) {
+		sgl_dirty_all();
+		return;
+	}
+	dirty[n_dirty].tex = tex;
+	dirty[n_dirty].b = *b;
+	dirty_no[n_dirty] = blog_draws;
+	dirty_why[n_dirty] = (int8_t)box_why;
+	n_dirty++;
+}
+
+/* index of an unflushed box the box meets, -1 none, -2 everything is unflushed */
+static int
+dirty_meets(GLuint tex, const struct sgl_box *b)
+{
+	if (dirty_all) {
+		return -2;
+	}
+	for (int i = 0; i < n_dirty; i++) {
+		if ((dirty[i].tex == tex || dirty[i].tex == 0 || tex == 0) && dirty[i].b.x0 < b->x1 && b->x0 < dirty[i].b.x1 &&
+		    dirty[i].b.y0 < b->y1 && b->y0 < dirty[i].b.y1) {
+			return i;
+		}
+	}
+	return -1;
+}
+
+/* viewport, cut by the scissor box when that is on */
+static void
+box_clip(struct sgl_box *b)
+{
+	GLint v[4] = {0};
+	glGetIntegerv(GL_VIEWPORT, v);
+	b->x0 = v[0];
+	b->y0 = v[1];
+	b->x1 = v[0] + v[2];
+	b->y1 = v[1] + v[3];
+	if (glIsEnabled(GL_SCISSOR_TEST)) {
+		glGetIntegerv(GL_SCISSOR_BOX, v);
+		b->x0 = b->x0 > v[0] ? b->x0 : v[0];
+		b->y0 = b->y0 > v[1] ? b->y0 : v[1];
+		b->x1 = b->x1 < v[0] + v[2] ? b->x1 : v[0] + v[2];
+		b->y1 = b->y1 < v[1] + v[3] ? b->y1 : v[1] + v[3];
+	}
+}
+
+/*
+ * Window box of a draw: its vertices through vertex_matrix and the viewport,
+ * a pixel wider on each side (4 for lines and points), inside the viewport
+ * and scissor. itype 0: glDrawArrays from first.
+ */
+static void
+draw_box(GLint prog, GLenum mode, GLint first, GLsizei count, GLenum itype, const void *indices, struct sgl_box *out)
+{
+	GLint vp[4] = {0}, on = 0, size = 0, type = 0, stride = 0, buf = 0, ebuf = 0;
+	GLfloat m[16];
+	void *ptr = NULL;
+	box_clip(out);
+	box_why = 1;                    /* program or count */
+	if (prog <= 0 || prog >= PROG_MAX || count <= 0 || count > 2048) {
+		return;
+	}
+	if (!pinfo[prog].known) {
+		pinfo[prog].known = 1;
+		pinfo[prog].pos = glGetAttribLocation(prog, "vertex_position");
+		pinfo[prog].mtx = glGetUniformLocation(prog, "vertex_matrix");
+	}
+	GLint loc = pinfo[prog].pos;
+	box_why = 2;                    /* no vertex_position / vertex_matrix */
+	if (loc < 0 || pinfo[prog].mtx < 0) {
+		return;
+	}
+	glGetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &on);
+	glGetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING, &buf);
+	if (itype != 0) {
+		glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &ebuf);
+	}
+	box_why = 3;                    /* not client arrays */
+	if (!on || buf != 0 || ebuf != 0 || (itype != 0 && indices == NULL)) {
+		return;
+	}
+	glGetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_SIZE, &size);
+	glGetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_TYPE, &type);
+	glGetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_STRIDE, &stride);
+	glGetVertexAttribPointerv(loc, GL_VERTEX_ATTRIB_ARRAY_POINTER, &ptr);
+	if (type != GL_FLOAT || size < 2 || size > 4 || ptr == NULL ||
+	    (itype != 0 && itype != GL_UNSIGNED_SHORT && itype != GL_UNSIGNED_BYTE && itype != GL_UNSIGNED_INT)) {
+		box_why = 4;            /* attribute or index type */
+		return;
+	}
+	if (stride == 0) {
+		stride = size * 4;
+	}
+	glGetUniformfv(prog, pinfo[prog].mtx, m);
+	glGetIntegerv(GL_VIEWPORT, vp);
+	float x0 = 1e30f, y0 = 1e30f, x1 = -1e30f, y1 = -1e30f;
+	for (GLsizei i = 0; i < count; i++) {
+		GLuint idx = itype == 0 ? (GLuint)(first + i) : itype == GL_UNSIGNED_SHORT ? ((const GLushort *)indices)[i] :
+		    itype == GL_UNSIGNED_BYTE ? ((const GLubyte *)indices)[i] : ((const GLuint *)indices)[i];
+		if (idx > 65535) {
+			box_why = 5;
+			return;
+		}
+		float v[4] = {0, 0, 0, 1};
+		memcpy(v, (const uint8_t *)ptr + (size_t)idx * (size_t)stride, (size_t)size * 4);
+		float cx = m[0] * v[0] + m[4] * v[1] + m[8] * v[2] + m[12] * v[3];
+		float cy = m[1] * v[0] + m[5] * v[1] + m[9] * v[2] + m[13] * v[3];
+		float cw = m[3] * v[0] + m[7] * v[1] + m[11] * v[2] + m[15] * v[3];
+		if (!(cw > 1e-4f) || !(cx == cx) || !(cy == cy)) {
+			box_why = 6;
+			return;         /* behind the eye or not a number: the whole clip box */
+		}
+		float wx = (float)vp[0] + (cx / cw * .5f + .5f) * (float)vp[2];
+		float wy = (float)vp[1] + (cy / cw * .5f + .5f) * (float)vp[3];
+		x0 = wx < x0 ? wx : x0;
+		y0 = wy < y0 ? wy : y0;
+		x1 = wx > x1 ? wx : x1;
+		y1 = wy > y1 ? wy : y1;
+	}
+	if (!(x0 > -30000.f && y0 > -30000.f && x1 < 30000.f && y1 < 30000.f)) {
+		box_why = 7;
+		return;
+	}
+	box_why = 0;
+	st.boxes++;
+	int pad = mode == GL_TRIANGLES || mode == GL_TRIANGLE_STRIP || mode == GL_TRIANGLE_FAN ? 1 : 4;
+	int bx0 = (int)x0 - 1 - pad, by0 = (int)y0 - 1 - pad, bx1 = (int)x1 + 2 + pad, by1 = (int)y1 + 2 + pad;
+	out->x0 = out->x0 > bx0 ? out->x0 : bx0;
+	out->y0 = out->y0 > by0 ? out->y0 : by0;
+	out->x1 = out->x1 < bx1 ? out->x1 : bx1;
+	out->y1 = out->y1 < by1 ? out->y1 : by1;
+}
+
 /* sampler and scale locations + 1 of programs with an fbfetch shader (0: none) */
 static GLint fbfetch_sampler[PROG_MAX], fbfetch_scale[PROG_MAX];
 static bool fbfetch_pending;    /* trace the region after this draw */
@@ -959,7 +1245,7 @@ fbfetch_link(GLuint program)
 
 /* before a draw of an fbfetch program: the framebuffer's texture on FBFETCH_UNIT, flushed */
 static void
-fbfetch_bind(GLint prog)
+fbfetch_bind(GLint prog, const struct sgl_box *box)
 {
 	GLint fb = 0, type = 0, att = 0, w = 0, h = 0, active = GL_TEXTURE0;
 	if (prog <= 0 || prog >= PROG_MAX || fbfetch_sampler[prog] == 0) {
@@ -992,7 +1278,26 @@ fbfetch_bind(GLint prog)
 	if (fbfetch_scale[prog] > 0) {
 		glUniform2f(fbfetch_scale[prog] - 1, w > 0 ? 1.0f / (GLfloat)w : 1.0f, h > 0 ? 1.0f / (GLfloat)h : 1.0f);
 	}
+	st.fbfetch++;
+	if (fbtrack && box != NULL) {
+		int met = dirty_meets((GLuint)att, box);
+		if (met == -1) {
+			st.fbfetch_skipped++;
+			blog_add("f%d,%d,%dx%d ", box->x0, box->y0, box->x1 - box->x0, box->y1 - box->y0);
+			return;
+		}
+		/* the draw's box, and the unflushed box it met with the draw that made it */
+		blog_add("[%d,%d,%dx%d", box->x0, box->y0, box->x1 - box->x0, box->y1 - box->y0);
+		if (met >= 0) {
+			blog_add(" on #%u t%u %d,%d,%dx%d r%d] ", dirty_no[met], dirty[met].tex, dirty[met].b.x0, dirty[met].b.y0,
+			    dirty[met].b.x1 - dirty[met].b.x0, dirty[met].b.y1 - dirty[met].b.y0, dirty_why[met]);
+		} else {
+			blog_add(" on all] ");
+		}
+	}
+	blog_barrier('F', prog, fb, att);
 	_mesa_TextureBarrierNV();
+	dirty_clear();
 	/* SWEETGL_TRACE: the first draws of each fbfetch program, wherever they happen */
 	static uint8_t traced[PROG_MAX];
 	if (trace_left > 0 && win_left == 0 && traced[prog] < 12) {
@@ -1006,10 +1311,18 @@ fbfetch_bind(GLint prog)
 
 /* before a draw: each unit holds what the program samples there, rect scale set */
 static bool
-draw_prep(GLenum mode, GLsizei count)
+draw_prep(GLenum mode, GLint first, GLsizei count, GLenum itype, const void *indices)
 {
 	GLint prog = 0, unit = -1, w = 0, h = 0, scale = -1;
 	bool fresh = false;
+	st.draws++;
+	if (fbtrack && sgl_current != track_ctx) {
+		/* the shadows below are one context's: another one starts from "nothing known" */
+		track_ctx = sgl_current;
+		memset(fb_known, 0, sizeof(fb_known));
+		cur_fb = FB_MAX;
+		sgl_dirty_all();
+	}
 	glGetIntegerv(GL_CURRENT_PROGRAM, &prog);
 	for (int i = 0; i < n_rect_programs; i++) {
 		if (rect_programs[i].program == (GLuint)prog) {
@@ -1055,8 +1368,18 @@ draw_prep(GLenum mode, GLsizei count)
 	if (active >= 0) {
 		glActiveTexture(GL_TEXTURE0 + active);
 	}
-	fbfetch_bind(prog);
+	unsigned before = blog_barriers;
+	struct sgl_box box;
+	if (fbtrack) {
+		draw_box(prog, mode, first, count, itype, indices, &box);
+	}
+	fbfetch_bind(prog, fbtrack ? &box : NULL);
 	feedback_barrier(prog);
+	if (fbtrack) {
+		dirty_add(dirty_target(), &box);        /* after the barrier: this draw is pending now */
+	}
+	blog_draws++;
+	blog_run += blog_barriers == before;
 	if (prog != 0 && window_draw()) {
 		trace_empty_samplers(prog);
 		trace_draw_state(prog, mode, count);
@@ -1120,7 +1443,7 @@ void
 sgl_DrawArrays(void *rctx, GLenum mode, GLint first, GLsizei count)
 {
 	SGL_CUR(rctx);
-	bool fresh = draw_prep(mode, count);
+	bool fresh = draw_prep(mode, first, count, 0, NULL);
 	if (fresh) {
 		GLint prog = 0;
 		glGetIntegerv(GL_CURRENT_PROGRAM, &prog);
@@ -1143,7 +1466,7 @@ void
 sgl_DrawElements(void *rctx, GLenum mode, GLsizei count, GLenum type, const void *indices)
 {
 	SGL_CUR(rctx);
-	bool fresh = draw_prep(mode, count);
+	bool fresh = draw_prep(mode, 0, count, type, indices);
 	if (fresh) {
 		GLint prog = 0, ebuf = 0;
 		glGetIntegerv(GL_CURRENT_PROGRAM, &prog);
@@ -1187,6 +1510,9 @@ sgl_LinkProgramARB(void *rctx, GLhandleARB program)
 {
 	SGL_CUR(rctx);
 	glLinkProgram(H(program));
+	if (H(program) < PROG_MAX) {
+		pinfo[H(program)].known = 0;
+	}
 	GLint ok = 0;
 	glGetProgramiv(H(program), GL_LINK_STATUS, &ok);
 	if (ok) {
@@ -1213,6 +1539,10 @@ sgl_FramebufferTexture2DEXT(void *rctx, GLenum target, GLenum attachment, GLenum
 	GLint fb = 0;
 	glGetIntegerv(GL_FRAMEBUFFER_BINDING, &fb);
 	TRACE("FramebufferTexture2D fb %d attachment %#x tex %u", fb, attachment, texture);
+	if (attachment == GL_COLOR_ATTACHMENT0 && target != GL_READ_FRAMEBUFFER && cur_fb < FB_MAX) {
+		fb_tex[cur_fb] = texture;
+		fb_known[cur_fb] = true;
+	}
 	glFramebufferTexture2D(target, attachment, textarget == 0x84F5 ? GL_TEXTURE_2D : textarget, texture, level);
 	SGL_POST(677);
 }
@@ -1237,6 +1567,18 @@ sgl_Clear(void *rctx, GLbitfield mask)
 	glGetIntegerv(GL_FRAMEBUFFER_BINDING, &fb);
 	GLfloat cc[4] = {0};
 	GLint sc[4] = {0};
+	st.clears++;
+	blog_add("c ");
+	if (fbtrack) {
+		/* a clear is held by the scissor box only, not by the viewport */
+		struct sgl_box cb = box_all;
+		if (glIsEnabled(GL_SCISSOR_TEST)) {
+			GLint b[4] = {0};
+			glGetIntegerv(GL_SCISSOR_BOX, b);
+			cb = (struct sgl_box){b[0], b[1], b[0] + b[2], b[1] + b[3]};
+		}
+		dirty_add(dirty_target(), &cb);
+	}
 	glGetFloatv(GL_COLOR_CLEAR_VALUE, cc);
 	glGetIntegerv(GL_SCISSOR_BOX, sc);
 	WTRACE("Clear fb %d mask %#x color %.3g,%.3g,%.3g,%.3g scissor %d %d,%d %dx%d", fb, mask, cc[0], cc[1], cc[2], cc[3],
@@ -1250,6 +1592,11 @@ sgl_BindFramebufferEXT(void *rctx, GLenum target, GLuint framebuffer)
 {
 	SGL_CUR(rctx);
 	WTRACE("BindFramebuffer %u", framebuffer);
+	st.fbo_binds++;
+	if (target == GL_FRAMEBUFFER || target == GL_DRAW_FRAMEBUFFER) {
+		cur_fb = framebuffer;
+	}
+	blog_add("b%u ", framebuffer);
 	glBindFramebuffer(target, framebuffer);
 	SGL_POST(672);
 }
@@ -1353,6 +1700,8 @@ sgl_TexSubImage2D(void *rctx, GLenum target, GLint level, GLint x, GLint y, GLsi
 	}
 	TRACE("TexSubImage2D tex %u level %d at %d,%d %dx%d fmt %#x type %#x row %d", unit_held[active_unit()],
 	    level, x, y, width, height, format, type, unpack_row());
+	st.uploads++;
+	st.upload_bytes += (uint64_t)width * (uint64_t)height * (uint64_t)upload_bpp(format, type);
 	glTexSubImage2D(target, level, x, y, width, height, format, type, pixels);
 	SGL_POST(307);
 }
@@ -1373,6 +1722,10 @@ sgl_TexImage2D(void *rctx, GLenum target, GLint level, GLint internalformat, GLs
 		internalformat = GL_BGRA_EXT;
 	}
 	pixels = upload_guard("TexImage2D", width, height, format, type, pixels);
+	if (pixels != NULL) {
+		st.uploads++;
+		st.upload_bytes += (uint64_t)width * (uint64_t)height * (uint64_t)upload_bpp(format, type);
+	}
 	glTexImage2D(target, level, internalformat, width, height, border, format, type, pixels);
 	SGL_POST(301);
 	tex_size_bound(target, level, width, height);
@@ -1410,6 +1763,19 @@ flush_stats(uint64_t t0, uint64_t t1)
 		sweet_drm_log("sweetgl: %.1f flushes/s, finish avg %llu us max %llu us, between %llu us",
 		    n * 1e9 / span, wait * tb.numer / tb.denom / 1000 / n, wait_max * tb.numer / tb.denom / 1000,
 		    cpu * tb.numer / tb.denom / 1000 / n);
+		sweet_drm_log("sweetgl: per flush: %.1f draws, %.2f uploads (%.1f KB), %.2f surface copies (%.1f KB), "
+		    "%.2f barriers, %.2f fbfetch (%.2f without a barrier), %.1f fbo binds, %.1f clears, %.2f surface binds (%.2f imports)",
+		    (double)st.draws / n, (double)st.uploads / n, st.upload_bytes / 1024.0 / n, (double)st.copies / n,
+		    st.copy_bytes / 1024.0 / n, (double)st.barriers / n, (double)st.fbfetch / n,
+		    (double)st.fbfetch_skipped / n, (double)st.fbo_binds / n,
+		    (double)st.clears / n, (double)st.surf_binds / n, (double)st.surf_imports / n);
+		if (fbtrack) {
+			sweet_drm_log("sweetgl: per flush: %.1f draws with a box from their vertices", (double)st.boxes / n);
+		}
+		static uint64_t wrap_last;
+		sweet_drm_log("sweetgl: per flush: %.1f surface wrap calls answered here", (double)(wrap_refused - wrap_last) / n);
+		wrap_last = wrap_refused;
+		memset(&st, 0, sizeof(st));
 		window = t1;
 		n = wait = wait_max = cpu = 0;
 	}
@@ -1420,8 +1786,20 @@ sgl_Flush(void *rctx)
 {
 	SGL_CUR(rctx);
 	uint64_t t0 = mach_absolute_time();
-	glFinish();
+	/*
+	 * SWEETGL_NOFINISH=1: submit without waiting for the GPU. The frame's
+	 * only reader is the kernel's present, a GPU quad queued on the same
+	 * ring after this submit (SweetFramebuffer.cpp presenter), so it runs
+	 * after the frame's draws whether CA waited or not.
+	 */
+	if (nofinish) {
+		glFlush();
+	} else {
+		glFinish();
+	}
+	dirty_clear();
 	flush_stats(t0, mach_absolute_time());
+	blog_frame();
 }
 
 void
@@ -1441,6 +1819,27 @@ sgl_TestObjectAPPLE(void *rctx, GLenum object, GLuint name)
 	SGL_CUR(rctx);
 	glFinish();
 	return GL_TRUE;
+}
+
+/*
+ * CA::Render::Image::retain_iosurface asks IOSurface to wrap each bitmap it
+ * is about to bind (IOSurfaceWrapClientImage, user client selector 6). The
+ * kernel refuses (SweetSurface.cpp: not supported), CA then uploads the
+ * bitmap once and keeps the texture, but it asks again at every bind: one
+ * failed kernel call per image per frame, 11.4% of the render thread while
+ * Settings scrolls (kff1 trace). Both wrap calls are patched in this
+ * process (sgl_install_wrap, as the QuartzCore hooks are) to give the same
+ * answer, NULL, without the call. dyld's __interpose did not reach calls
+ * between shared cache libraries (wrap1 run). SWEETGL_WRAP=1 leaves them.
+ */
+extern void *IOSurfaceWrapClientImage(void *, void *, void *, void *, void *, void *, void *, void *);
+extern void *IOSurfaceWrapClientMemory(void *, void *, void *, void *, void *, void *, void *, void *);
+
+static void *
+sgl_wrap_refuse(void)
+{
+	wrap_refused++;
+	return NULL;
 }
 
 /* ---- IOSurfaces as textures ---- */
@@ -1662,6 +2061,8 @@ copy_surface(IOSurfaceRef s, GLenum target, GLenum format, GLenum type, size_t w
 	glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
 	GLint ifmt = format == GL_RED ? GL_R8 : format == GL_RG ? GL_RG8 :
 	    type == GL_HALF_FLOAT ? GL_RGBA16F : (GLint)format;
+	st.copies++;
+	st.copy_bytes += (uint64_t)pitch * h;
 	glTexImage2D(target, 0, ifmt, (GLsizei)w, (GLsizei)h, 0, format, type, base);
 	GLenum e = glGetError();
 	glPixelStorei(GL_UNPACK_ROW_LENGTH, row);
@@ -1744,7 +2145,9 @@ bind_surface(IOSurfaceRef s, GLenum target, GLenum format, GLenum type, uint32_t
 		.pitch = (uint32_t)pitch,
 		.base = (uintptr_t)IOSurfaceGetBaseAddressOfPlane(s, plane),
 	};
+	st.surf_binds++;
 	img.res = img.format != PIPE_FORMAT_NONE ? surf_res_get(&key) : NULL;
+	st.surf_imports += img.res == NULL;
 	if (img.res == NULL && img.format != PIPE_FORMAT_NONE &&
 	    sweet_drm_import_iosurface(IOSurfaceGetID(s), (uint64_t)(uintptr_t)IOSurfaceGetBaseAddress(s),
 	    &handle, &size) == 0) {
@@ -2187,6 +2590,39 @@ sgl_patch(uint32_t *t, const uint32_t want[4], void (*to)(void))
 	return true;
 }
 
+/* 16 bytes at a function's entry become ldr x16, #8; br x16; .quad to */
+static bool
+sgl_patch_entry(void *fn, void *to)
+{
+	uint32_t *t = fn;
+	vm_address_t page = (vm_address_t)t & ~(vm_address_t)vm_page_mask;
+	if (vm_protect(mach_task_self(), page, vm_page_size * 2, FALSE, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) !=
+	    KERN_SUCCESS) {
+		return false;
+	}
+	uint32_t patch[4] = {0x58000050, 0xd61f0200, 0, 0};
+	uint64_t target = (uint64_t)(uintptr_t)to;
+	memcpy(&patch[2], &target, 8);
+	memcpy(t, patch, sizeof(patch));
+	vm_protect(mach_task_self(), page, vm_page_size * 2, FALSE, VM_PROT_READ | VM_PROT_EXECUTE);
+	sys_icache_invalidate(t, sizeof(patch));
+	return true;
+}
+
+static void
+sgl_install_wrap(void)
+{
+	const char *w = getenv("SWEETGL_WRAP");
+	if (w != NULL && w[0] == '1') {
+		return;
+	}
+	uintptr_t img = (uintptr_t)(void *)IOSurfaceWrapClientImage, mem = (uintptr_t)(void *)IOSurfaceWrapClientMemory;
+	/* each patch is 16 bytes: the two entries must not share them */
+	bool ok = img != 0 && mem != 0 && (img > mem ? img - mem : mem - img) >= 16 &&
+	    sgl_patch_entry((void *)img, (void *)sgl_wrap_refuse) && sgl_patch_entry((void *)mem, (void *)sgl_wrap_refuse);
+	sweet_drm_log("sweetgl: IOSurface wrap calls answered here: %s", ok ? "installed" : "FAILED");
+}
+
 static void
 sgl_install_hooks(void)
 {
@@ -2296,7 +2732,21 @@ sweetgl_eagl_install(void)
 	const char *t = getenv("SWEETGL_TRACE");
 	trace_left = t && t[0] == '1' ? 20000 : 0;
 	dump_shaders = trace_left > 0;
+	const char *ft = getenv("SWEETGL_FBTRACK");
+	fbtrack = ft == NULL || ft[0] != '0';
+	const char *nf = getenv("SWEETGL_NOFINISH");
+	nofinish = nf != NULL && nf[0] == '1';
+	const char *bl = getenv("SWEETGL_BLOG"), *ba = getenv("SWEETGL_BLOG_AFTER");
+	blog_left = bl ? atoi(bl) : 0;
+	const char *be = getenv("SWEETGL_BLOG_EVERY");
+	blog_every = be != NULL && atoi(be) > 0 ? (unsigned)atoi(be) : 1;
+	if (ba != NULL) {
+		mach_timebase_info_data_t tb;
+		mach_timebase_info(&tb);
+		blog_after = mach_absolute_time() + (uint64_t)atoi(ba) * 1000000000ull * tb.denom / tb.numer;
+	}
 	sgl_install_texfns();
+	sgl_install_wrap();
 	if (trace_left > 0) {
 		sgl_install_fmt_hook();
 	}

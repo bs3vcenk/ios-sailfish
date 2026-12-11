@@ -27,6 +27,9 @@ void sgl_post(int slot);
 
 void sgl_unsupported(int slot, const char *name);
 
+/* a call that writes pixels outside eagl.c's draw and clear paths: every target counts as unflushed */
+void sgl_dirty_all(void);
+
 extern void *const sgl_dispatch[SGL_SLOTS];
 extern const char *const sgl_slot_names[SGL_SLOTS];
 

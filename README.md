@@ -6,11 +6,11 @@ This project ports Apple's open-source XNU kernel (xnu-8796, the iOS 16 generati
 
 > Experimental, not a usable phone OS. Many things are missing or stubbed (see below) and Apple's security model is mostly switched off. It installs into the `userdata` partition and so **erases Android's user data**.
 
-## Status (2026-10-22)
+## Status (2026-12-11)
 
 - Boots from `fastboot boot` to the lock screen in **about 20 seconds**.
 - **GPU acceleration on the Adreno 530**: CoreAnimation's own OpenGL ES renderer runs on Mesa's freedreno driver, through our own kernel GPU driver.
-- Display updates **up to 60 Hz**. The GPU scales each frame onto the panel and the display flips between two buffers, so there is no tearing and no CPU copy. The UI runs at roughly 20–40 frames/s depending on the screen: CoreAnimation's CPU work in backboardd (and the app's main thread) is now the limit, not the GPU.
+- Display updates **up to 60 Hz**. The GPU scales each frame onto the panel and the display flips between two buffers, so there is no tearing and no CPU copy. The UI animates at **54–58 frames/s** (home screen page swipes 54, Settings scrolling 58, measured with the tracer below at the standard clocks; 35 and 45 before patch 0203), and at 57–58 in both with the on-demand clock boost. What is left is CPU time, not the GPU (10–20 % busy): backboardd's render thread needs about 12 ms per frame, and an app's main thread sometimes more than one frame, e.g. SpringBoard for the first frames of a page swipe.
 - Lock screen, home screen, App Library, Control Center, notification center, Settings, the stock iOS 16 wallpaper with its layered artwork, and **all stock Apple apps** (Weather, Calendar, Clock, Mail, Notes, Maps, Music, Calculator, Files, ...).
 - Touchscreen, power / volume buttons, **real battery percentage and charging**.
 - **Brightness control and display sleep**: the Control Center / Settings slider, and the screen fades out on lock and back in on wake.
@@ -21,7 +21,7 @@ This project ports Apple's open-source XNU kernel (xnu-8796, the iOS 16 generati
 | Area | State |
 | --- | --- |
 | Boot | Stock Pixel bootloader → `fastboot boot` of our shim → XNU. Nothing is flashed to boot partitions |
-| CPU | All 4 Kryo cores via PSCI (1228 / 1363 MHz; optional `sweetboost=1824 sweetboostpwr=1478` or turbo to 1594 / 2150 MHz with `sweetturbo=1`, both run hot), 16K pages, GICv3 with device interrupts, timers |
+| CPU | All 4 Kryo cores via PSCI (1228 / 1363 MHz; `sweetiboost=1824 sweetiboostpwr=1478` raises the clocks only while the screen is touched or animating, and only below the first thermal step; the permanent `sweetboost=1824 sweetboostpwr=1478` and turbo to 1594 / 2150 MHz with `sweetturbo=1` run hot), 16K pages, GICv3 with device interrupts, timers |
 | Memory | 2 GB (the upper DDR bank), DDR clocked to 1804 MHz through the RPM |
 | Storage | Own UFS host driver; the iOS root is a journaled HFS+ volume in `userdata`, read/write |
 | iOS userland | Real iPhone 8 16.7.16 root filesystem, cryptexes and shared cache (the userland is ARMv8.0-clean, so it runs on Kryo) |
@@ -93,7 +93,7 @@ Host tools besides Xcode 15.4 (unpacked at `research/xcode15/Xcode.app`; it runs
    sailfishwlan=1
    ```
 
-   Boot-args are limited to 608 bytes; longer command lines are cut off silently. Join a network from Settings (or add `sailfishssid=` / `sailfishpsk=` to join at boot).
+   Optional: `sweetiboost=1824 sweetiboostpwr=1478` (CPU clocks up while the UI moves: about 57–58 frames/s instead of 54–58, at the price of heat; 15–20 s of continuous animation can reach 85 °C, where the boost ends until the SoC has cooled). Boot-args are limited to 608 bytes; longer command lines are cut off silently. Join a network from Settings (or add `sailfishssid=` / `sailfishpsk=` to join at boot).
 
 5. **Logs:** boot TWRP (`fastboot boot twrp.img`), then `tools/sweet-log-pull.sh OUT.txt`.
 
@@ -105,6 +105,7 @@ Host tools besides Xcode 15.4 (unpacked at `research/xcode15/Xcode.app`; it runs
 | `shim/` | The boot shim (`build-pixel.sh`, `pixel.c`, console, pstore) |
 | `tools/mkadt.py`, `tools/mkpayload.py` | Apple Device Tree generator and kernel payload packer |
 | `tools/sweetgl/` | `sweetgl.dylib`: Mesa freedreno + libdrm/msm emulation over the kernel GPU driver + the EAGL shim for CoreAnimation (Mesa itself is fetched and built by `mesa-setup.sh`) |
+| `tools/sweet-trace/` | Performance tooling for the tracer in the kernel (see below): `dump-pull.py` fetches traces and screenshots from the phone, `trace.py` / `swipes.py` / `events.py` analyse them, `bench/std.txt` is the standard touch script |
 | `tools/gpu-shaders/`, `tools/ir3asm/` | Hand-written Adreno compute shaders used by the kernel (frame scaling, self-tests) and their assembler |
 | `tools/mkiosroot*.sh`, `tools/sweet-root-tweaks.py` | iOS root image builder and the userland changes it needs |
 
@@ -115,6 +116,21 @@ Host tools besides Xcode 15.4 (unpacked at `research/xcode15/Xcode.app`; it runs
 - `bsd/dev/sweet_rpm.c`: talks to the RPM like Linux (GLINK, smd-rpm) for regulators, clocks, DDR and the memory rail.
 - `bsd/dev/sailfish_wlan.c`, `iokit/Kernel/arm/SailfishWLAN.cpp`: the QCA6174 Wi-Fi driver and its Apple80211 / IONetworking face for wifid and configd (Apple's IONetworkingFamily is staged into the kernel by `xnu/patches/0175-stage-ionetworking.sh`).
 - `bsd/dev/sweet_ufs.c`, `sweet_keys.c`, `sweet_touch.c`, `sweet_perf.c`: storage, buttons, touch, CPU clocks.
+- `bsd/dev/sweet_sample.c`, `osfmk/arm64/sleh.c`: a tracer (1 kHz samples with user stacks on all CPUs, context switches, frame / touch / GPU submit events) and a scripted touch benchmark, for finding where frame time goes.
+
+## Measuring frame rate
+
+The kernel can replay a touch script and record what every CPU does meanwhile. Pack a script as payload blob `BENCH` (`--blob BENCH=tools/sweet-trace/bench/std.txt`; commands: `wait`, `tap`, `swipe`, `drag`, `key`, `trace 1|0`, `dump`, `shot`, `stat`, `cpubench`, `fastboot`, `repeat N` … `end`, coordinates in iOS pixels). `trace 1` starts the tracer, `dump` writes the trace to a raw area at the end of `userdata` (before the log ring, outside the HFS+ volume), `shot` stores a screenshot there, `stat LABEL` prints frame statistics to the kernel log, `fastboot` reboots into the bootloader. Then, from TWRP:
+
+```
+tools/sweet-trace/dump-pull.py OUT            # traces and screenshots
+tools/sweet-trace/trace.py OUT --tag 0 --kernel xnu/out-local-NNNN/kernel.development.sweet --tree backboardd
+tools/sweet-trace/swipes.py OUT 0             # the first frames after each touch-down
+```
+
+`trace.py` prints frames per second while animating, CPU time per frame for each thread, which thread a late frame waited for, and call trees (`dsc-syms.py` makes the symbol table of the shared cache). Wait a few minutes after boot before measuring: iOS's first-boot work keeps the cores busy and the SoC hot.
+
+What 0203 found and removed, per frame of a home screen swipe: about 15 GPU submits, each of which made the kernel flush every page of every buffer it listed (the pmap never clears the modified bit of wired mappings; a third of the render thread), a software SHA-256 signature on every Mach message, and a kernel call that always fails for every image CoreAnimation binds. `sweetgl.dylib` now flushes before a framebuffer-fetch draw only when that draw overlaps pixels drawn since the last flush (`SWEETGL_FBTRACK=0` turns that off) and answers the image call itself (`SWEETGL_WRAP=1` passes it on).
 
 ## Credits
 

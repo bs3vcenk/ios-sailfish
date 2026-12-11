@@ -1,0 +1,1603 @@
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+index caf948a..9b9843a 100644
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -1694,6 +1694,28 @@ fence_now(void)
+ 	return *(volatile uint32_t *)g_fence_va;
+ }
+ 
++/*
++ * 0203 tracer: event 5 submit (seqno, IBs), 6/7 a fence wait's start and end
++ * (seqno), 9 the fence value whenever the 1 ms trace tick sees it move
++ * (a0 = fence, a1 = last submitted: the GPU is busy while they differ).
++ */
++extern void sweet_trace_event(uint32_t id, uint64_t a0, uint64_t a1);
++void sweet_gpu_trace_tick(void);
++void
++sweet_gpu_trace_tick(void)
++{
++	static uint32_t last_f, last_s;
++	if (g_fence_va == 0) {
++		return;
++	}
++	uint32_t f = fence_now(), sub = g_submit_seq;
++	if (f != last_f || sub != last_s) {
++		last_f = f;
++		last_s = sub;
++		sweet_trace_event(9, f, sub);
++	}
++}
++
+ /* VM lock held: declare the GPU hung. */
+ static void
+ gpu_hung(const char *why)
+@@ -1779,6 +1801,7 @@ sweet_gpu_submit(const struct sweet_gpu_ib *ib, uint32_t n, uint32_t *seqno)
+ 		flush_dcache64((addr64_t)rb_pa, PAGE_SIZE, TRUE);
+ 		gw(g_gpu, R_CP_RB_WPTR, rb_n);
+ 		*seqno = seq;
++		sweet_trace_event(5, seq, n);
+ 	}
+ 	lck_mtx_unlock(&sweet_gpu_vm_lock);
+ 	return ret;
+@@ -1793,11 +1816,19 @@ sweet_gpu_wait(uint32_t seqno, uint32_t timeout_ms)
+ 	uint64_t deadline, spin_until;
+ 	clock_interval_to_deadline(timeout_ms, NSEC_PER_MSEC, &deadline);
+ 	clock_interval_to_deadline(2, NSEC_PER_MSEC, &spin_until);
++	bool waited = false;
+ 	for (;;) {
+ 		uint32_t f = fence_now();
+ 		if ((int32_t)(f - seqno) >= 0) {
++			if (waited) {
++				sweet_trace_event(7, seqno, f);
++			}
+ 			return 0;
+ 		}
++		if (!waited) {
++			waited = true;
++			sweet_trace_event(6, seqno, f);
++		}
+ 		if (!g_ready) {
+ 			return ENXIO;
+ 		}
+diff --git a/bsd/dev/sweet_perf.c b/bsd/dev/sweet_perf.c
+index d7b984f..4ebca80 100644
+--- a/bsd/dev/sweet_perf.c
++++ b/bsd/dev/sweet_perf.c
+@@ -77,6 +77,33 @@ static int perf_sleep_chan;
+ #define S11_VSET_NOM    165u            /* 905 mV: 80 mV + 5 mV * vset */
+ #define S11_VSET_TURBO  172u            /* 940 mV */
+ 
++/*
++ * 0203: the voltage and PLL steps below now also run at every touch (the
++ * interactive boost in sweet_thermal.c), not just on thermal steps: their
++ * register blocks are mapped once (each ml_io_map takes kernel io map space
++ * for good) and their progress lines are dropped while sweet_perf_quiet is
++ * set (failures still print).
++ */
++int sweet_perf_quiet;
++#define PERF_SAY(...) do { if (!sweet_perf_quiet) { printf(__VA_ARGS__); } } while (0)
++
++static vm_offset_t
++perf_map_once(vm_offset_t pa)
++{
++	static struct { vm_offset_t pa, va; } m[8];
++	for (int i = 0; i < 8; i++) {
++		if (m[i].pa == pa && m[i].va != 0) {
++			return m[i].va;
++		}
++		if (m[i].va == 0) {
++			m[i].va = ml_io_map(pa, 0x1000);
++			m[i].pa = pa;
++			return m[i].va;
++		}
++	}
++	return ml_io_map(pa, 0x1000);
++}
++
+ static uint32_t
+ clk_rd(vm_offset_t base, uint32_t off)
+ {
+@@ -165,7 +192,7 @@ clk_pll_start(const struct clk_pll *p, vm_offset_t b, vm_offset_t muxbase, uint3
+ 		perf_cbf_mux_cfg = mux & ~3u;
+ 	}
+ 	delay(5);
+-	printf("SWEET CLK: %s PLL locked after %u us, L=%u (%u.%u MHz), mux %#x -> %#x\n",
++	PERF_SAY("SWEET CLK: %s PLL locked after %u us, L=%u (%u.%u MHz), mux %#x -> %#x\n",
+ 	    p->name, us, l, l * 192 / 10, l * 192 % 10, mux, clk_rd(muxbase, muxoff));
+ }
+ 
+@@ -177,7 +204,7 @@ clk_pll_start(const struct clk_pll *p, vm_offset_t b, vm_offset_t muxbase, uint3
+ static bool
+ saw_set_vset(uint32_t expect, uint32_t vset)
+ {
+-	vm_offset_t saw = ml_io_map(SAW_PA, 0x1000);
++	vm_offset_t saw = perf_map_once(SAW_PA);
+ 	if (!saw) {
+ 		return false;
+ 	}
+@@ -185,7 +212,7 @@ saw_set_vset(uint32_t expect, uint32_t vset)
+ 	bool v4 = major == 4;   /* SAW2 v4.x moved the control registers; v3.0 (major 1) and v2.3 share the old ones */
+ 	uint32_t id = v4 ? 0xc04 : 0x04, sts = v4 ? 0xc18 : 0x14, rst = v4 ? 0xc1c : 0x18;
+ 	uint32_t vctl = v4 ? 0x900 : 0x1c, avs = v4 ? 0x904 : 0x20, data3 = 0x4c;
+-	printf("SWEET CLK: SAW ver=%#x id=%#x pmic_sts=%#x vctl=%#x data3=%#x avs=%#x\n",
++	PERF_SAY("SWEET CLK: SAW ver=%#x id=%#x pmic_sts=%#x vctl=%#x data3=%#x avs=%#x\n",
+ 	    ver, clk_rd(saw, id), clk_rd(saw, sts), clk_rd(saw, vctl), clk_rd(saw, data3), clk_rd(saw, avs));
+ 	/* PMIC_STS is 0 until the SAW sends its first level (ABL set S11 over SPMI). */
+ 	uint32_t cur = clk_rd(saw, sts) & 0xffu;
+@@ -202,7 +229,7 @@ saw_set_vset(uint32_t expect, uint32_t vset)
+ 		delay(1);
+ 	}
+ 	delay(200);     /* ramp: 35 mV at the FTS2.5 step rate takes well under this */
+-	printf("SWEET CLK: SAW pmic_sts=%#x after %u us\n", clk_rd(saw, sts), us);
++	PERF_SAY("SWEET CLK: SAW pmic_sts=%#x after %u us\n", clk_rd(saw, sts), us);
+ 	return (clk_rd(saw, sts) & 0xffu) == vset;
+ }
+ 
+@@ -235,14 +262,14 @@ perf_volt_up(void)
+ 		printf("SWEET CLK: S11 not raised (vset=%u), clocks stay nominal\n", vset);
+ 		return false;
+ 	}
+-	printf("SWEET CLK: S11 vset=%u (940 mV)\n", vset);
++	PERF_SAY("SWEET CLK: S11 vset=%u (940 mV)\n", vset);
+ 	perf_s11_high = true;
+ 	perf_s11_vset_note(S11_VSET_TURBO);
+-	vm_offset_t macc = ml_io_map(MEMACC_PA, 0x1000);
++	vm_offset_t macc = perf_map_once(MEMACC_PA);
+ 	if (macc) {
+ 		uint32_t a = clk_rd(macc, 0xc0);
+ 		clk_wr(macc, 0xc0, a & ~0x1fu);
+-		printf("SWEET CLK: mem-acc %#x -> %#x\n", a, clk_rd(macc, 0xc0));
++		PERF_SAY("SWEET CLK: mem-acc %#x -> %#x\n", a, clk_rd(macc, 0xc0));
+ 	}
+ 	return true;
+ }
+@@ -408,7 +435,7 @@ sweet_perf_set_volt(bool high)
+ 	if (set && vset == S11_VSET_NOM) {
+ 		perf_s11_high = false;
+ 		perf_s11_vset_note(S11_VSET_NOM);
+-		printf("SWEET CLK: S11 back to vset=%u (905 mV)\n", vset);
++		PERF_SAY("SWEET CLK: S11 back to vset=%u (905 mV)\n", vset);
+ 	} else {
+ 		printf("SWEET CLK: S11 not lowered (vset=%u), stays at 940 mV\n", vset);
+ 	}
+@@ -949,21 +976,43 @@ perf_thread(void *arg, wait_result_t result)
+ static void
+ pon_warm_reset(uint16_t ppid)
+ {
+-	uint8_t ctl = 0xff, ctl2 = 0xff;
+-	bool ok = sweet_pmic_write(ppid, 0x5b, 0x00);
+-	delay(500);
+-	ok = ok && sweet_pmic_write(ppid, 0x5a, 0x01);
+-	ok = ok && sweet_pmic_write(ppid, 0x5b, 0x80);
+-	delay(500);
+-	(void)(sweet_pmic_read(ppid, 0x5a, &ctl) && sweet_pmic_read(ppid, 0x5b, &ctl2));
+-	printf("SWEET FASTBOOT: PON %#x PS_HOLD reset %s: ctl %#x ctl2 %#x\n", ppid, ok ? "warm" : "write FAILED", ctl, ctl2);
++	/*
++	 * 0203: one of the three writes can fail (seen once in six runs, kff1:
++	 * "PON 0x8 write FAILED", the reset left disabled, PS_HOLD then did
++	 * nothing and the phone kept running). Repeat until the registers read
++	 * back as set, a few times.
++	 */
++	for (int attempt = 0; attempt < 8; attempt++) {
++		uint8_t ctl = 0xff, ctl2 = 0xff;
++		bool ok = sweet_pmic_write(ppid, 0x5b, 0x00);
++		delay(500);
++		ok = ok && sweet_pmic_write(ppid, 0x5a, 0x01);
++		ok = ok && sweet_pmic_write(ppid, 0x5b, 0x80);
++		delay(500);
++		bool rd = sweet_pmic_read(ppid, 0x5a, &ctl) && sweet_pmic_read(ppid, 0x5b, &ctl2);
++		bool set = ok && rd && (ctl & 0x0f) == 0x01 && (ctl2 & 0x80);
++		printf("SWEET FASTBOOT: PON %#x PS_HOLD reset %s: ctl %#x ctl2 %#x%s\n", ppid,
++		    ok ? "warm" : "write FAILED", ctl, ctl2, set ? "" : ", again");
++		if (set) {
++			return;
++		}
++		delay(20000);
++	}
+ }
+ 
++void sweet_perf_fastboot_now(void);
+ static void
+ fastboot_thread(void *arg, wait_result_t result)
+ {
+ 	(void)result;
+ 	perf_wait((unsigned)(uintptr_t)arg);
++	sweet_perf_fastboot_now();
++}
++
++/* Reboot into fastboot from the calling thread (also the bench script's last step, 0203). */
++void
++sweet_perf_fastboot_now(void)
++{
+ 	pon_warm_reset(0x008);  /* PM8994 (SID 0) */
+ 	pon_warm_reset(0x208);  /* PMI8994 (SID 2, qcom,secondary-pon-reset) */
+ 	printf("SWEET FASTBOOT: rebooting to fastboot in 11 s\n");
+diff --git a/bsd/dev/sweet_sample.c b/bsd/dev/sweet_sample.c
+index d680819..ca64b8d 100644
+--- a/bsd/dev/sweet_sample.c
++++ b/bsd/dev/sweet_sample.c
+@@ -182,10 +182,473 @@ sweet_prof_thread(__unused void *arg, __unused wait_result_t wr)
+ 	}
+ }
+ 
++/*
++ * 0203: tracer control and the bench script.
++ *
++ * The tracer (osfmk/arm64/sleh.c) records stack samples of every CPU, every
++ * context switch and frame events (vsync, swap, present, GPU submit / fence,
++ * touch) into one buffer (boot-arg sweettracemb, default 64 MiB; sample rate
++ * sweettracehz, default 1000 per CPU). A timer on each CPU makes sure an
++ * interrupt arrives every period. The buffer goes to the raw dump area
++ * (sweet_ufs.c) as section 'TRCE', with a text section 'TRCM' before it:
++ * timebase, kernel slide, a line per process (pid, name, Mach-O header,
++ * shared cache slide) and per thread (tools/sweet-trace.py reads both).
++ *
++ * The bench script is the payload blob BENCH (research/mkboot.sh BENCH=file):
++ * text, one command a line, coordinates in iOS pixels (750x1334):
++ *   wait MS                    key K MS (0 power, 1 vol up, 3 home; held MS)
++ *   tap X Y                    swipe X0 Y0 X1 Y1 MS      (lifts moving: a fling)
++ *   drag X0 Y0 X1 Y1 MS HOLD   (rests HOLD ms before lifting)
++ *   trace 1|0                  dump          (trace buffer to flash, then empty)
++ *   shot                       (screenshot to flash)
++ *   stat TEXT                  (frames since the last stat, to the log)
++ *   mark N                     (trace event 10)
++ *   repeat N ... end           (nests 4 deep)
++ *   fastboot                   (reboot into fastboot)
++ * so that a boot measures a fixed workload with nobody touching the phone.
++ */
++#include <kern/timer_call.h>
++#include <kern/kalloc.h>
++#include <kern/clock.h>
++#include <kern/sched_prim.h>
++#include <kern/cpu_number.h>
++#include <pexpert/device_tree.h>
++#include <machine/machine_routines.h>
++
++extern uint64_t *sweet_trace_buf;
++extern uint32_t sweet_trace_cap;
++extern uint32_t _Atomic sweet_trace_pos, sweet_trace_dropped;
++extern volatile int sweet_trace_on;
++extern uint64_t sweet_trace_period;
++extern void sweet_trace_event(uint32_t id, uint64_t a0, uint64_t a1);
++extern void sweet_gpu_trace_tick(void);
++extern int sweet_trace_task_meta(const char *name, int pid, task_t task, char *out, int max);
++extern int sweet_dump_write(uint32_t type, uint32_t tag, const void *data, uint64_t len);
++extern int sweet_fb_screenshot(uint32_t tag);
++extern void sweet_perf_fastboot_now(void);
++extern void sweet_hid_touch(int finger, int down, int x, int y);
++extern void sweet_hid_key(int key, int down);
++extern struct processor *cpu_to_processor(int cpu);
++extern struct processor *thread_bind(struct processor *processor);
++extern uint64_t sweet_fb_bench_gap[7];
++extern uint64_t sweet_fb_stat_presents;
++extern uint64_t sweet_gpu_stat[5];
++extern vm_offset_t vm_kernel_slide;
++extern int scnprintf(char *, size_t, const char *, ...) __printflike(3, 4);
++extern long int strtol(const char *, char **, int);
++extern vm_map_address_t phystokv(uint64_t pa);
++extern task_t kernel_task;
++
++#define TRACE_CPUS 8
++static timer_call_data_t trace_timer[TRACE_CPUS];
++static bool trace_timer_setup;
++
++static void
++trace_tick(timer_call_param_t p0, __unused timer_call_param_t p1)
++{
++	uintptr_t cpu = (uintptr_t)p0;
++	if (!sweet_trace_on) {
++		return;
++	}
++	if (cpu == 0) {
++		sweet_gpu_trace_tick();
++	}
++	timer_call_enter(&trace_timer[cpu], mach_absolute_time() + sweet_trace_period,
++	    TIMER_CALL_SYS_CRITICAL | TIMER_CALL_LOCAL);
++}
++
++static void
++trace_start(void)
++{
++	if (sweet_trace_buf == NULL) {
++		uint32_t mb = 64, hz = 1000;
++		PE_parse_boot_argn("sweettracemb", &mb, sizeof(mb));
++		PE_parse_boot_argn("sweettracehz", &hz, sizeof(hz));
++		mb = MIN(MAX(mb, 1u), 128u);
++		hz = MIN(MAX(hz, 10u), 10000u);
++		void *b = kalloc_data((vm_size_t)mb << 20, Z_WAITOK | Z_ZERO);
++		if (b == NULL) {
++			printf("SWEET TRACE: no memory for %u MiB\n", mb);
++			return;
++		}
++		nanoseconds_to_absolutetime(NSEC_PER_SEC / hz, &sweet_trace_period);
++		sweet_trace_cap = (uint32_t)(((uint64_t)mb << 20) / 8);
++		sweet_trace_buf = b;
++		printf("SWEET TRACE: %u MiB buffer, %u samples/s per CPU\n", mb, hz);
++	}
++	if (sweet_trace_on) {
++		return;
++	}
++	int ncpu = MIN(ml_get_cpu_count(), TRACE_CPUS);
++	sweet_trace_on = 1;
++	for (int c = 0; c < ncpu; c++) {
++		(void)thread_bind(cpu_to_processor(c));
++		thread_block(THREAD_CONTINUE_NULL);
++		if (!trace_timer_setup) {
++			timer_call_setup(&trace_timer[c], trace_tick, (timer_call_param_t)(uintptr_t)c);
++		}
++		timer_call_enter(&trace_timer[c], mach_absolute_time() + sweet_trace_period,
++		    TIMER_CALL_SYS_CRITICAL | TIMER_CALL_LOCAL);
++	}
++	trace_timer_setup = true;
++	(void)thread_bind(PROCESSOR_NULL);
++	thread_block(THREAD_CONTINUE_NULL);
++	sweet_trace_event(11, 1, 0);
++}
++
++static char *trace_meta;
++static int trace_meta_n;
++#define TRACE_META_MAX (1 << 20)
++
++static int
++trace_meta_proc(proc_t p, __unused void *arg)
++{
++	char name[32];
++	proc_name(proc_pid(p), name, sizeof(name));
++	task_t task = proc_task(p);
++	if (task != TASK_NULL) {
++		trace_meta_n += sweet_trace_task_meta(name, proc_pid(p), task, trace_meta + trace_meta_n,
++		    TRACE_META_MAX - trace_meta_n);
++	}
++	return PROC_RETURNED;
++}
++
++static void
++trace_dump(uint32_t tag)
++{
++	static int chan;
++	if (sweet_trace_buf == NULL) {
++		return;
++	}
++	bool was_on = sweet_trace_on;
++	sweet_trace_on = 0;
++	(void)tsleep(&chan, PZERO, "sweettrc", hz / 20);      /* writers in flight finish */
++	uint32_t words = MIN(os_atomic_load(&sweet_trace_pos, relaxed), sweet_trace_cap);
++	if (trace_meta == NULL) {
++		trace_meta = kalloc_data(TRACE_META_MAX, Z_WAITOK | Z_ZERO);
++	}
++	if (trace_meta != NULL) {
++		mach_timebase_info_data_t tb;
++		clock_timebase_info(&tb);
++		trace_meta_n = scnprintf(trace_meta, TRACE_META_MAX,
++		    "H timebase %u %u kslide 0x%lx words %u dropped %u period %llu now %llu\n", tb.numer, tb.denom,
++		    (unsigned long)vm_kernel_slide, words, os_atomic_load(&sweet_trace_dropped, relaxed),
++		    sweet_trace_period, mach_absolute_time());
++		trace_meta_n += sweet_trace_task_meta("kernel_task", 0, kernel_task, trace_meta + trace_meta_n,
++		    TRACE_META_MAX - trace_meta_n);
++		proc_iterate(PROC_ALLPROCLIST, trace_meta_proc, NULL, NULL, NULL);
++		(void)sweet_dump_write('TRCM', tag, trace_meta, (uint64_t)trace_meta_n);
++	}
++	(void)sweet_dump_write('TRCE', tag, sweet_trace_buf, (uint64_t)words * 8);
++	bzero(sweet_trace_buf, (size_t)words * 8);
++	os_atomic_store(&sweet_trace_pos, 0, relaxed);
++	os_atomic_store(&sweet_trace_dropped, 0, relaxed);
++	if (was_on) {
++		trace_start();
++	}
++}
++
++static void
++bench_until(uint64_t deadline)
++{
++	static int chan;
++	(void)assert_wait_deadline(&chan, THREAD_UNINT, deadline);
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++static void
++bench_ms(uint64_t ms)
++{
++	uint64_t deadline;
++	clock_interval_to_deadline((uint32_t)ms, NSEC_PER_MSEC, &deadline);
++	bench_until(deadline);
++}
++
++/* iOS pixels (750x1334) -> panel pixels (1080x1920) */
++#define BX(x) ((int)((x) * 1080 / 750))
++#define BY(y) ((int)((y) * 1920 / 1334))
++
++static void
++bench_swipe(long x0, long y0, long x1, long y1, long ms, long hold)
++{
++	uint64_t step, t0 = mach_absolute_time();
++	long steps = MAX(ms * 60 / 1000, 1);
++	nanoseconds_to_absolutetime(NSEC_PER_SEC / 60, &step);
++	sweet_hid_touch(0, 1, BX(x0), BY(y0));
++	for (long i = 1; i <= steps; i++) {
++		bench_until(t0 + (uint64_t)i * step);
++		sweet_hid_touch(0, 1, BX(x0 + (x1 - x0) * i / steps), BY(y0 + (y1 - y0) * i / steps));
++	}
++	if (hold > 0) {
++		bench_ms((uint64_t)hold);
++	} else {
++		bench_until(t0 + (uint64_t)(steps + 1) * step);
++	}
++	sweet_hid_touch(0, 0, BX(x1), BY(y1));
++}
++
++/*
++ * cpubench: what each core delivers right now, for the record next to the
++ * frame numbers. On each CPU in turn: a chain of dependent single-cycle adds
++ * (two per iteration, so iterations * 2 / time is the clock the core really
++ * runs at) and a pointer chase through a random cycle of cache lines in 16 KB,
++ * 256 KB, 768 KB and 8 MB (L1, L2 of both clusters, L2 of the perf cluster
++ * only, DRAM).
++ */
++static uint64_t __attribute__((noinline))
++bench_spin(uint64_t n)
++{
++	uint64_t x = 1, y = 3;
++	for (uint64_t i = 0; i < n; i++) {
++		x += y;
++		y ^= x;
++		__asm__ volatile ("");
++	}
++	return x ^ y;
++}
++
++static uint32_t __attribute__((noinline))
++bench_chase(const uint32_t *buf, uint32_t at, uint32_t steps)
++{
++	while (steps--) {
++		at = buf[(size_t)at * 16];
++	}
++	return at;
++}
++
++static uint64_t
++bench_ns(uint64_t t0)
++{
++	uint64_t ns;
++	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++	return ns;
++}
++
++static void
++bench_cpu(void)
++{
++	static const uint32_t kb[4] = { 16, 256, 768, 8192 };
++	extern uint32_t sweet_perf_get_mhz(int cluster);
++	uint32_t *buf = kalloc_data((vm_size_t)kb[3] << 10, Z_WAITOK | Z_ZERO);
++	if (buf == NULL) {
++		printf("SWEET BENCH: cpubench: no memory\n");
++		return;
++	}
++	volatile uint64_t sink = 0;
++	for (int cpu = 0; cpu < ml_get_cpu_count() && cpu < 4; cpu++) {
++		thread_bind(cpu_to_processor(cpu));
++		thread_block(THREAD_CONTINUE_NULL);
++		uint64_t best = ~0ull;
++		for (int r = 0; r < 3; r++) {
++			uint64_t t0 = mach_absolute_time();
++			sink += bench_spin(4000000);
++			uint64_t ns = bench_ns(t0);
++			best = MIN(best, ns);
++		}
++		uint64_t mhz = 8000000ull * 1000 / MAX(best, 1ull);
++		uint64_t ps[4];
++		for (int k = 0; k < 4; k++) {
++			uint32_t lines = kb[k] * 1024 / 64, seed = 12345 + k;
++			for (uint32_t i = 0; i < lines; i++) {
++				buf[(size_t)i * 16] = i;
++			}
++			for (uint32_t i = lines - 1; i > 0; i--) {       /* Sattolo: one cycle through all lines */
++				seed = seed * 1664525u + 1013904223u;
++				uint32_t j = (uint32_t)(((uint64_t)(seed >> 4) * i) >> 28);
++				uint32_t t = buf[(size_t)i * 16];
++				buf[(size_t)i * 16] = buf[(size_t)j * 16];
++				buf[(size_t)j * 16] = t;
++			}
++			uint32_t at = bench_chase(buf, 0, MIN(lines, 100000u));   /* warm */
++			uint32_t steps = 400000;
++			uint64_t t0 = mach_absolute_time();
++			at = bench_chase(buf, at, steps);
++			ps[k] = bench_ns(t0) * 1000 / steps;
++			sink += at;
++		}
++		printf("SWEET BENCH: cpubench cpu %d on %d (cluster clock %u MHz): add chain runs at %llu MHz; load latency "
++		    "16K %llu.%02llu ns, 256K %llu.%02llu ns, 768K %llu.%02llu ns, 8M %llu.%02llu ns\n", cpu, cpu_number(),
++		    sweet_perf_get_mhz(cpu >= 2), mhz, ps[0] / 1000, ps[0] % 1000 / 10, ps[1] / 1000, ps[1] % 1000 / 10,
++		    ps[2] / 1000, ps[2] % 1000 / 10, ps[3] / 1000, ps[3] % 1000 / 10);
++	}
++	thread_bind(PROCESSOR_NULL);
++	thread_block(THREAD_CONTINUE_NULL);
++	kfree_data(buf, (vm_size_t)kb[3] << 10);
++}
++
++static void
++bench_stat(const char *label)
++{
++	static uint64_t last_gap[7], last_presents, last_time;
++	uint64_t now = mach_absolute_time(), ns, g[7], d[7];
++	memcpy(g, sweet_fb_bench_gap, sizeof(g));
++	uint64_t presents = sweet_fb_stat_presents;
++	for (int i = 0; i < 7; i++) {
++		d[i] = g[i] - last_gap[i];
++	}
++	absolutetime_to_nanoseconds(now - last_time, &ns);
++	uint64_t ms = MAX(ns / NSEC_PER_MSEC, 1ull);
++	printf("SWEET BENCH: stat %s: %llu ms, swaps %llu (%llu.%llu/s), presents %llu (%llu.%llu/s), "
++	    "gaps <12 %llu <20 %llu <29 %llu <37 %llu <54 %llu more %llu\n", label, ms,
++	    d[6], d[6] * 1000 / ms, d[6] * 10000 / ms % 10,
++	    presents - last_presents, (presents - last_presents) * 1000 / ms, (presents - last_presents) * 10000 / ms % 10,
++	    d[0], d[1], d[2], d[3], d[4], d[5]);
++	static uint64_t last_gpu[5];
++	uint64_t gs[5], gd[5];
++	memcpy(gs, sweet_gpu_stat, sizeof(gs));
++	for (int i = 0; i < 5; i++) {
++		gd[i] = gs[i] - last_gpu[i];
++	}
++	uint64_t fr = MAX(d[6], 1ull), sb = MAX(gd[0], 1ull);
++	printf("SWEET BENCH: stat %s: GPU submits %llu (%llu.%llu a swap), per submit: %llu bos, %llu pages checked, "
++	    "%llu flushed as written, %llu as unmanaged\n", label, gd[0], gd[0] / fr, gd[0] * 10 / fr % 10,
++	    gd[1] / sb, gd[2] / sb, gd[3] / sb, gd[4] / sb);
++	memcpy(last_gpu, gs, sizeof(gs));
++	memcpy(last_gap, g, sizeof(g));
++	last_presents = presents;
++	last_time = now;
++}
++
++static const char *
++bench_blob(uint32_t *len)
++{
++	DTEntry node;
++	uint64_t const *v;
++	unsigned int size;
++	if (SecureDTLookupEntry(NULL, "/chosen/memory-map", &node) != kSuccess ||
++	    SecureDTGetProperty(node, "BENCH", (void const **)&v, &size) != kSuccess || size != 16) {
++		return NULL;
++	}
++	*len = (uint32_t)v[1];
++	return (const char *)phystokv(v[0]);
++}
++
++#define BENCH_ARGS 8
++static void
++bench_thread(__unused void *arg, __unused wait_result_t wr)
++{
++	uint32_t len = 0, shots = 0, dumps = 0;
++	const char *blob = bench_blob(&len);
++	if (blob == NULL || len == 0 || len > (1u << 20)) {
++		return;
++	}
++	char *text = kalloc_data(len + 1, Z_WAITOK | Z_ZERO);
++	if (text == NULL) {
++		return;
++	}
++	memcpy(text, blob, len);
++	printf("SWEET BENCH: script of %u bytes\n", len);
++	struct { char *at; long left; } loop[4];
++	int depth = 0;
++	for (char *line = text; line != NULL && *line;) {
++		char *next = strchr(line, '\n');
++		if (next != NULL) {
++			*next++ = 0;
++		}
++		char cmd[16] = "", rest[96] = "";
++		long a[BENCH_ARGS] = {0};
++		int na = 0;
++		char *p = line;
++		while (*p == ' ' || *p == '\t') {
++			p++;
++		}
++		size_t cl = 0;
++		while (p[cl] && p[cl] != ' ' && p[cl] != '\t' && p[cl] != '\r') {
++			cl++;
++		}
++		strlcpy(cmd, p, MIN(cl + 1, sizeof(cmd)));
++		p += cl;
++		while (*p == ' ' || *p == '\t') {
++			p++;
++		}
++		strlcpy(rest, p, sizeof(rest));
++		for (char *r = rest; *r; r++) {
++			if (*r == '\r') {
++				*r = 0;
++				break;
++			}
++		}
++		while (*p && na < BENCH_ARGS) {
++			char *e = NULL;
++			a[na] = strtol(p, &e, 0);
++			if (e == p) {
++				break;
++			}
++			na++;
++			p = e;
++			while (*p == ' ' || *p == '\t') {
++				p++;
++			}
++		}
++		char *resume = next;     /* strchr cut the line: loops restore the newline */
++		if (cmd[0] == 0 || cmd[0] == '#') {
++			/* blank or comment */
++		} else if (!strcmp(cmd, "wait")) {
++			bench_ms((uint64_t)a[0]);
++		} else if (!strcmp(cmd, "key")) {
++			sweet_hid_key((int)a[0], 1);
++			bench_ms((uint64_t)MAX(a[1], 30));
++			sweet_hid_key((int)a[0], 0);
++		} else if (!strcmp(cmd, "tap")) {
++			sweet_hid_touch(0, 1, BX(a[0]), BY(a[1]));
++			bench_ms(60);
++			sweet_hid_touch(0, 0, BX(a[0]), BY(a[1]));
++		} else if (!strcmp(cmd, "swipe")) {
++			bench_swipe(a[0], a[1], a[2], a[3], a[4], 0);
++		} else if (!strcmp(cmd, "drag")) {
++			bench_swipe(a[0], a[1], a[2], a[3], a[4], MAX(a[5], 1));
++		} else if (!strcmp(cmd, "trace")) {
++			if (a[0]) {
++				trace_start();
++			} else {
++				sweet_trace_on = 0;
++			}
++			printf("SWEET BENCH: trace %s\n", a[0] ? "on" : "off");
++		} else if (!strcmp(cmd, "dump")) {
++			trace_dump(dumps++);
++		} else if (!strcmp(cmd, "shot")) {
++			int e = sweet_fb_screenshot(shots++);
++			if (e) {
++				printf("SWEET BENCH: screenshot failed (%d)\n", e);
++			}
++		} else if (!strcmp(cmd, "stat")) {
++			bench_stat(rest);
++		} else if (!strcmp(cmd, "cpubench")) {
++			bench_cpu();
++		} else if (!strcmp(cmd, "mark")) {
++			sweet_trace_event(10, (uint64_t)a[0], 0);
++		} else if (!strcmp(cmd, "log")) {
++			printf("SWEET BENCH: %s\n", rest);
++		} else if (!strcmp(cmd, "repeat") && depth < 4) {
++			loop[depth].at = next;
++			loop[depth].left = a[0];
++			depth++;
++		} else if (!strcmp(cmd, "end") && depth > 0) {
++			if (--loop[depth - 1].left > 0) {
++				resume = loop[depth - 1].at;
++			} else {
++				depth--;
++			}
++		} else if (!strcmp(cmd, "fastboot")) {
++			sweet_perf_fastboot_now();
++		} else {
++			printf("SWEET BENCH: unknown command '%s'\n", cmd);
++		}
++		if (next != NULL) {
++			next[-1] = '\n';
++		}
++		line = resume;
++	}
++	printf("SWEET BENCH: script done\n");
++}
++
+ void
+ sweet_sample_start(void)
+ {
+ 	thread_t thread;
++	if (kernel_thread_start(bench_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
+ 	if (kernel_thread_start(sweet_prof_thread, NULL, &thread) == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
+ 	}
+diff --git a/bsd/dev/sweet_thermal.c b/bsd/dev/sweet_thermal.c
+index ba6eeb7..e237f0f 100644
+--- a/bsd/dev/sweet_thermal.c
++++ b/bsd/dev/sweet_thermal.c
+@@ -166,6 +166,50 @@ therm_apply(int from, int to, int t, int which)
+ 	    ok0 && ok1 ? "" : " (PLL FAILED: cluster on aux clock)");
+ }
+ 
++/*
++ * Interactive boost (0203, boot-args sweetiboost=PERF_MHZ and
++ * sweetiboostpwr=PWR_MHZ, e.g. 1824 and 1478; off without them).
++ *
++ * At the nominal clocks the apps' main threads miss frames of their own
++ * (std2 traces: SpringBoard p90 17.3 ms of CPU a frame while paging the
++ * home screen), and backboardd's render thread sits near the 16.7 ms a
++ * frame may take. The same run with sweetboost=1824 held 57 frames/s in
++ * both tests, but heats the phone all the time. So the higher clocks are
++ * only on while somebody is using the screen: from a touch until
++ * IBOOST_TOUCH_MS after the last one, or IBOOST_ANIM_MS after it while
++ * frames keep coming (a fling, an app opening). Then back to the boot
++ * clocks and 905 mV.
++ *
++ * Only at thermal level 0 with the display on and below `up` - 5 C; at
++ * `up` the boost goes first (and stays off until `down`), then the thermal
++ * steps follow as before. A touch wakes the governor thread at once
++ * (sweet_thermal_touch) so the clocks are up within the first frames.
++ */
++#define IBOOST_TOUCH_MS 1500u
++#define IBOOST_ANIM_MS  6000u
++extern int sweet_perf_quiet;                    /* sweet_perf.c: no progress lines from the clock steps */
++extern uint64_t sweet_fb_bench_gap[7];          /* SweetFramebuffer.cpp: [6] = swaps so far */
++volatile uint64_t sweet_touch_stamp;            /* mach_absolute_time of the last touch event */
++static volatile int therm_ib_armed;             /* a touch should wake the governor */
++static volatile int therm_ib_on;
++
++void sweet_thermal_touch(void);
++void
++sweet_thermal_touch(void)
++{
++	static uint64_t last_kick;
++	uint64_t now = mach_absolute_time(), gap;
++	sweet_touch_stamp = now;
++	if (!therm_ib_armed || therm_ib_on) {
++		return;
++	}
++	absolutetime_to_nanoseconds(now - last_kick, &gap);
++	if (gap > 100 * NSEC_PER_MSEC) {
++		last_kick = now;
++		thread_wakeup((event_t)&therm_wait_chan);
++	}
++}
++
+ static void
+ therm_wait_ms(unsigned ms)
+ {
+@@ -288,68 +332,149 @@ therm_thread(void *arg, wait_result_t result)
+ 	int level = 0, since = 0, tick = 0, wait = 0, applied = 0, idlelow = 1;
+ 	bool active = false;
+ 	(void)PE_parse_boot_argn("sweetidlelow", &idlelow, sizeof(idlelow));
++	uint32_t ib_perf = 0, ib_pwr = 0, ib_count = 0;
++	(void)PE_parse_boot_argn("sweetiboost", &ib_perf, sizeof(ib_perf));
++	(void)PE_parse_boot_argn("sweetiboostpwr", &ib_pwr, sizeof(ib_pwr));
++	bool ib_hot = false;
++	uint64_t next_full = 0, tick_abs, ib_swaps = 0, ib_swaps_at = 0;
++	int ib_fps = 0, which = 0, t = TS_INVALID;
++	nanoseconds_to_absolutetime(500 * NSEC_PER_MSEC, &tick_abs);
+ 	for (;;) {
+-		ts_sample();
+-		if (!active && sweet_perf_clocks_ready && on) {
+-			top[0] = sweet_perf_get_mhz(0);
+-			top[1] = sweet_perf_get_mhz(1);
+-			active = top[0] != 0 && top[1] != 0;
+-			if (active) {
+-				therm_levels(top[0], top[1]);
++		/* the 500 ms tick below; a touch (sweet_thermal_touch) wakes the loop in between for the boost alone */
++		bool full = mach_absolute_time() >= next_full;
++		if (full) {
++			next_full = mach_absolute_time() + tick_abs;
++			ts_sample();
++			if (!active && sweet_perf_clocks_ready && on) {
++				top[0] = sweet_perf_get_mhz(0);
++				top[1] = sweet_perf_get_mhz(1);
++				active = top[0] != 0 && top[1] != 0;
++				if (active) {
++					therm_levels(top[0], top[1]);
++				}
++				printf("SWEET THERMAL: governor %s: pwr %u perf %u MHz at start, %d levels down to %u/%u, up %d.%d down %d.%d hard %d.%d C\n",
++				    active ? "on" : "OFF (cluster clock unknown)", top[0], top[1], levels, active ? lvl_pwr[levels - 1] : 0,
++				    active ? lvl_perf[levels - 1] : 0, T_FMT(up), T_FMT(down), T_FMT(hard));
++			} else if (!active && !on && !wait) {
++				printf("SWEET THERMAL: governor off (sweettherm=0), sampling only\n");
++				wait = 1;
+ 			}
+-			printf("SWEET THERMAL: governor %s: pwr %u perf %u MHz at start, %d levels down to %u/%u, up %d.%d down %d.%d hard %d.%d C\n",
+-			    active ? "on" : "OFF (cluster clock unknown)", top[0], top[1], levels, active ? lvl_pwr[levels - 1] : 0,
+-			    active ? lvl_perf[levels - 1] : 0, T_FMT(up), T_FMT(down), T_FMT(hard));
+-		} else if (!active && !on && !wait) {
+-			printf("SWEET THERMAL: governor off (sweettherm=0), sampling only\n");
+-			wait = 1;
+-		}
+-		int which = 0, t = ts_hottest(&which);
+-		since++;
+-		if (active && t != TS_INVALID) {
+-			int want = level;
+-			if (t >= hard) {
+-				want = levels - 1;
+-			} else if (t >= up && since >= 4 && level < levels - 1) {
+-				want = level + 1;
+-			} else if (t < down && since >= 10 && level > 0) {
+-				want = level - 1;
++			t = ts_hottest(&which);
++			since++;
++			if (active && t != TS_INVALID) {
++				int want = level;
++				if (t >= hard) {
++					want = levels - 1;
++				} else if (t >= up && since >= 4 && level < levels - 1 && !therm_ib_on) {
++				/* (boosted: the boost goes first, below, and this step waits another 2 s) */
++					want = level + 1;
++				} else if (t < down && since >= 10 && level > 0) {
++					want = level - 1;
++				}
++				if (want != level) {
++					level = want;
++					since = 0;
++				}
++				/* Display asleep: the lowest level (sweetidlelow=0 keeps the thermal level). */
++				int eff = sweet_display_on || !idlelow ? level : levels - 1;
++				if (eff != applied) {
++					sweet_perf_quiet = 0;
++					therm_apply(applied, eff, t, which);    /* also ends a boost: level clocks, rail as they need */
++					applied = eff;
++					therm_ib_on = 0;
++				}
++				/*
++				 * GPU and DDR by level: the boot rates at levels 0-1, at most
++				 * 400 / 1017 MHz at 2-3, 300 / 681 from 4 on; with the display
++				 * asleep 300 / 412 at any level. Both setters return at once
++				 * when nothing changes and never go above the boot rate.
++				 */
++				bool disp = sweet_display_on != 0;
++				(void)sweet_gpu_set_mhz(!disp ? 300 : level <= 1 ? 600 : level <= 3 ? 400 : 300);
++				(void)sweet_perf_set_ddr(!disp ? 412 : level <= 1 ? 1804 : level <= 3 ? 1017 : 681);
++				uint32_t cap = sweet_thermal_charge_cap_ma;
++				if (!cap && t >= 950) {
++					sweet_thermal_charge_cap_ma = 500;
++					printf("SWEET THERMAL: %d.%d C: charging capped at 500 mA\n", T_FMT(t));
++				} else if (cap && t < 850) {
++					sweet_thermal_charge_cap_ma = 0;
++					printf("SWEET THERMAL: %d.%d C: charging cap released\n", T_FMT(t));
++				}
+ 			}
+-			if (want != level) {
+-				level = want;
+-				since = 0;
++			if (++tick % 20 == 0 && t != TS_INVALID) {
++				int cpu = sweet_thermal_temp(TS_CPU_MASK, 0), gpu = sweet_thermal_temp((1u << 19) | (1u << 20), 0);
++				printf("SWEET THERMAL: hottest %d.%d C (tsens%d.%d), cpu %d.%d gpu %d.%d, level %d (applied %d%s), charge cap %u mA, hid reads %u\n",
++				    T_FMT(t), S_FMT(which), T_FMT(cpu), T_FMT(gpu), level, applied, therm_low ? ", low rail" : "", sweet_thermal_charge_cap_ma,
++				    sweet_thermal_hid_reads);
++				if (ib_perf && ib_count) {
++					printf("SWEET THERMAL: interactive boost %s, %u times so far\n", therm_ib_on ? "on" : "off", ib_count);
++				}
+ 			}
+-			/* Display asleep: the lowest level (sweetidlelow=0 keeps the thermal level). */
+-			int eff = sweet_display_on || !idlelow ? level : levels - 1;
+-			if (eff != applied) {
+-				therm_apply(applied, eff, t, which);
+-				applied = eff;
++			/* frames a second over the last tick, for "frames keep coming" */
++			uint64_t sw = sweet_fb_bench_gap[6], nowa = mach_absolute_time(), span;
++			absolutetime_to_nanoseconds(nowa - ib_swaps_at, &span);
++			ib_fps = span > 0 ? (int)((sw - ib_swaps) * NSEC_PER_SEC / span) : 0;
++			ib_swaps = sw;
++			ib_swaps_at = nowa;
++		}
++
++		if (active && ib_perf > lvl_perf[0] && t != TS_INVALID) {
++			uint32_t bpwr = ib_pwr > lvl_pwr[0] ? MIN(ib_pwr, 1593u) : lvl_pwr[0];
++			uint32_t bperf = MIN(ib_perf, 2150u);
++			uint64_t idle_ns;
++			absolutetime_to_nanoseconds(mach_absolute_time() - sweet_touch_stamp, &idle_ns);
++			bool used = sweet_touch_stamp != 0 && (idle_ns < IBOOST_TOUCH_MS * NSEC_PER_MSEC ||
++			    (idle_ns < IBOOST_ANIM_MS * NSEC_PER_MSEC && ib_fps >= 20));
++			if (t >= up) {
++				ib_hot = true;
++			} else if (t < down) {
++				ib_hot = false;
+ 			}
+-			/*
+-			 * GPU and DDR by level: the boot rates at levels 0-1, at most
+-			 * 400 / 1017 MHz at 2-3, 300 / 681 from 4 on; with the display
+-			 * asleep 300 / 412 at any level. Both setters return at once
+-			 * when nothing changes and never go above the boot rate.
+-			 */
+-			bool disp = sweet_display_on != 0;
+-			(void)sweet_gpu_set_mhz(!disp ? 300 : level <= 1 ? 600 : level <= 3 ? 400 : 300);
+-			(void)sweet_perf_set_ddr(!disp ? 412 : level <= 1 ? 1804 : level <= 3 ? 1017 : 681);
+-			uint32_t cap = sweet_thermal_charge_cap_ma;
+-			if (!cap && t >= 950) {
+-				sweet_thermal_charge_cap_ma = 500;
+-				printf("SWEET THERMAL: %d.%d C: charging capped at 500 mA\n", T_FMT(t));
+-			} else if (cap && t < 850) {
+-				sweet_thermal_charge_cap_ma = 0;
+-				printf("SWEET THERMAL: %d.%d C: charging cap released\n", T_FMT(t));
++			bool want = used && applied == 0 && !therm_low && sweet_display_on && !ib_hot &&
++			    (therm_ib_on || t < up - 50);
++			therm_ib_armed = applied == 0 && !therm_low && sweet_display_on && !ib_hot;
++			if (want != (therm_ib_on != 0)) {
++				sweet_perf_quiet = ib_count >= 3;       /* the first three in full, then one line each */
++				bool ok = true;
++				if (want) {
++					ok = sweet_perf_set_volt(true);
++					if (ok) {
++						ok = sweet_perf_set_mhz(0, bpwr) && sweet_perf_set_mhz(1, bperf);
++					}
++					if (!ok) {
++						/* rail or a PLL refused: the boot clocks, and no more tries this boot */
++						(void)sweet_perf_set_mhz(0, lvl_pwr[0]);
++						(void)sweet_perf_set_mhz(1, lvl_perf[0]);
++						(void)sweet_perf_set_volt(false);
++						ib_perf = 0;
++						therm_ib_armed = 0;
++						sweet_perf_quiet = 0;
++						printf("SWEET THERMAL: interactive boost failed (rail or PLL), off for this boot\n");
++					} else {
++						ib_count++;
++					}
++				} else {
++					(void)sweet_perf_set_mhz(0, lvl_pwr[0]);
++					(void)sweet_perf_set_mhz(1, lvl_perf[0]);
++					(void)sweet_perf_set_volt(false);
++					since = 0;      /* the thermal step, if it is still hot, after another 2 s */
++				}
++				therm_ib_on = want && ok;
++				if (ib_count <= 12 || (want && ib_count % 50 == 0)) {
++					printf("SWEET THERMAL: interactive boost %s at %d.%d C: pwr %u perf %u MHz (%u)\n",
++					    therm_ib_on ? "on" : "off", T_FMT(t), therm_ib_on ? bpwr : lvl_pwr[0],
++					    therm_ib_on ? bperf : lvl_perf[0], ib_count);
++				}
++				sweet_perf_quiet = 0;
+ 			}
++		} else {
++			therm_ib_armed = 0;
+ 		}
+-		if (++tick % 20 == 0 && t != TS_INVALID) {
+-			int cpu = sweet_thermal_temp(TS_CPU_MASK, 0), gpu = sweet_thermal_temp((1u << 19) | (1u << 20), 0);
+-			printf("SWEET THERMAL: hottest %d.%d C (tsens%d.%d), cpu %d.%d gpu %d.%d, level %d (applied %d%s), charge cap %u mA, hid reads %u\n",
+-			    T_FMT(t), S_FMT(which), T_FMT(cpu), T_FMT(gpu), level, applied, therm_low ? ", low rail" : "", sweet_thermal_charge_cap_ma,
+-			    sweet_thermal_hid_reads);
++		uint64_t nowb = mach_absolute_time();
++		if (nowb < next_full) {
++			(void)assert_wait_deadline(&therm_wait_chan, THREAD_UNINT, next_full);
++			thread_block(THREAD_CONTINUE_NULL);
+ 		}
+-		therm_wait_ms(500);
+ 	}
+ }
+ 
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index 73ac1b2..d916a1f 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -823,6 +823,96 @@ sweet_log_start(void)
+ 	}
+ }
+ 
++/*
++ * Raw dump area (0203): binary diagnostics too large for the console log
++ * (trace buffers, screenshots) go to SWEET_DUMP_BLOCKS device blocks just
++ * before the log ring, also far behind the HFS image. Block 0 of the area
++ * is a directory:
++ *   "SWEETDMP" | u32 version 1 | u32 sections | u64 boot stamp
++ *   then per section: u32 type (fourcc) | u32 tag | u64 first block (in the
++ *   area) | u64 bytes
++ * Sections are appended in call order; every boot starts the area again.
++ * Read with tools/sweet-dump-pull.sh. Thread context only.
++ */
++#define SWEET_DUMP_BLOCKS       40000u          /* 156 MiB, log ring included */
++#define SWEET_DUMP_SECTIONS     120u
++
++struct sweet_dump_dir {
++	char magic[8];
++	uint32_t version, sections;
++	uint64_t stamp;
++	struct {
++		uint32_t type, tag;
++		uint64_t block, bytes;
++	} s[SWEET_DUMP_SECTIONS];
++};
++static struct sweet_dump_dir sweet_dump_dir;
++static uint64_t sweet_dump_next = 1;
++
++int sweet_dump_write(uint32_t type, uint32_t tag, const void *data, uint64_t len);
++
++int
++sweet_dump_write(uint32_t type, uint32_t tag, const void *data, uint64_t len)
++{
++	_Static_assert(sizeof(struct sweet_dump_dir) <= UFS_BLOCK, "dump directory is one block");
++	if (!su.writable || su.nblocks < 4 * SWEET_DUMP_BLOCKS) {
++		return ENXIO;
++	}
++	uint64_t base = su.first_block + su.nblocks - SWEET_DUMP_BLOCKS;
++	uint64_t cap = SWEET_DUMP_BLOCKS - SWEET_LOG_BLOCKS;
++	uint64_t need = (len + UFS_BLOCK - 1) / UFS_BLOCK;
++	void *bounce = (void *)(su.dma + DMA_BOUNCE);
++	int error = 0;
++
++	lck_mtx_lock(&sweet_ufs_lock);
++	if (sweet_dump_dir.sections >= SWEET_DUMP_SECTIONS || need > cap - sweet_dump_next) {
++		lck_mtx_unlock(&sweet_ufs_lock);
++		printf("SWEET DUMP: no room for %llu bytes (section %u, block %llu of %llu)\n", len,
++		    sweet_dump_dir.sections, sweet_dump_next, cap);
++		return ENOSPC;
++	}
++	uint64_t first = sweet_dump_next;
++	for (uint64_t off = 0; off < len && !error;) {
++		uint32_t n = (uint32_t)MIN(len - off, (uint64_t)BOUNCE_SIZE);
++		uint32_t blocks = (n + UFS_BLOCK - 1) / UFS_BLOCK;
++		memcpy(bounce, (const uint8_t *)data + off, n);
++		if (n % UFS_BLOCK) {
++			bzero((uint8_t *)bounce + n, UFS_BLOCK - n % UFS_BLOCK);
++		}
++		error = ufs_write_blocks(base + sweet_dump_next, blocks);
++		sweet_dump_next += blocks;
++		off += n;
++		if (!error && (off >> 20) % 8 == 0) {
++			/* let the root file system in between long dumps */
++			lck_mtx_unlock(&sweet_ufs_lock);
++			lck_mtx_lock(&sweet_ufs_lock);
++		}
++	}
++	if (!error) {
++		struct sweet_dump_dir *d = &sweet_dump_dir;
++		if (d->sections == 0) {
++			memcpy(d->magic, "SWEETDMP", 8);
++			d->version = 1;
++			d->stamp = mach_absolute_time();
++		}
++		d->s[d->sections].type = type;
++		d->s[d->sections].tag = tag;
++		d->s[d->sections].block = first;
++		d->s[d->sections].bytes = len;
++		d->sections++;
++		bzero(bounce, UFS_BLOCK);
++		memcpy(bounce, d, sizeof(*d));
++		error = ufs_write_blocks(base, 1);
++	}
++	if (!error) {
++		error = ufs_sync_cache();
++	}
++	lck_mtx_unlock(&sweet_ufs_lock);
++	printf("SWEET DUMP: section %c%c%c%c tag %u: %llu bytes at block %llu%s\n", (char)(type >> 24), (char)(type >> 16),
++	    (char)(type >> 8), (char)type, tag, len, first, error ? " FAILED" : "");
++	return error;
++}
++
+ /* Root device for rd=ufsroot0 (IOFindBSDRoot). */
+ int sweet_ufs_rootdev(dev_t *dev);
+ 
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 4890f8f..9775e4a 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -101,6 +101,10 @@ extern "C" bool sweet_fbcon_dcs(uint8_t cmd, uint8_t param);
+ extern "C" vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
+ /* Read by bsd/dev/sweet_perf.c. */
+ extern "C" uint64_t sweet_fb_stat_swaps, sweet_fb_stat_presents, sweet_fb_stat_present_abs;
++/* 0203 tracer (osfmk/arm64/sleh.c) and raw dump area (bsd/dev/sweet_ufs.c) */
++extern "C" void sweet_trace_event(uint32_t id, uint64_t a0, uint64_t a1);
++extern "C" int sweet_dump_write(uint32_t type, uint32_t tag, const void *data, uint64_t len);
++extern "C" int sweet_fb_screenshot(uint32_t tag);
+ uint64_t sweet_fb_stat_swaps, sweet_fb_stat_presents, sweet_fb_stat_present_abs;
+ 
+ class IOMobileFramebuffer : public IOService {
+@@ -134,6 +138,8 @@ public:
+ 	uint32_t      fSwapID;
+ 	bool          fConsolePaused;
+ 	uint8_t       fPending[SWEET_FB_SWAP_REC_SIZE];     /* latest swap, not yet shown */
++	uint8_t       fShown[SWEET_FB_SWAP_REC_SIZE];       /* the swap on the panel (screenshots) */
++	bool          fShownValid;
+ 	bool          fDirty;
+ 	IOLock       *fPresentLock;     /* swaps and panel copies, in order */
+ 	uint64_t      fMinAbs;          /* least time between panel copy starts, minus slack */
+@@ -166,6 +172,7 @@ public:
+ 	void present(const uint8_t *rec);
+ 	void presentPending(void);
+ 	void setPower(bool on);
++	int  screenshot(uint32_t tag);
+ 	bool startScaled(void);
+ 	bool gpuStart(void);
+ 	uint64_t gpuMap(SweetSurface *s);
+@@ -174,6 +181,7 @@ public:
+ 	    int32_t dx, int32_t dy, int32_t w, int32_t h);
+ };
+ 
++static AppleCLCD *gSweetFB;      /* 0203: for sweet_fb_screenshot */
+ OSDefineMetaClassAndStructors(AppleCLCD, IOMobileFramebuffer);
+ 
+ /*
+@@ -431,6 +439,7 @@ AppleCLCD::start(IOService *provider)
+ 	}
+ 	thread_deallocate(pt);
+ 
++	gSweetFB = this;
+ 	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
+ 	setProperty("external", false);
+ 	setProperty("DisplayPipePlaneBaseAlignment", 64ULL, 32);
+@@ -691,6 +700,7 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 	AppleCLCD *fb = (AppleCLCD *)owner;
+ 	uint64_t now = mach_absolute_time();
+ 	uint64_t count = ++fb->fVsyncCount;
++	sweet_trace_event(1, count, 0);
+ 	uint64_t values[6] = {
+ 		(uint32_t)count, (uint32_t)(count >> 32),
+ 		(uint32_t)now, (uint32_t)(now >> 32),
+@@ -738,6 +748,8 @@ static uint32_t sweet_fb_swaps_logged;
+ /* gaps between swaps: < 20, < 37, < 54, longer ms (1, 2, 3, 4+ vsyncs; SWEET PERF) */
+ extern "C" uint64_t sweet_fb_stat_gap[4];
+ uint64_t sweet_fb_stat_gap[4];
++extern "C" uint64_t sweet_fb_bench_gap[7];
++uint64_t sweet_fb_bench_gap[7];
+ static uint64_t sweet_fb_last_swap;
+ static uint64_t sweet_fb_swap_count;
+ 
+@@ -759,12 +771,17 @@ AppleCLCD::swap(const uint8_t *rec)
+ 	memcpy(fPending, rec, SWEET_FB_SWAP_REC_SIZE);
+ 	fDirty = true;
+ 	sweet_fb_stat_swaps++;
++	sweet_trace_event(2, get32(rec, 0x50), get32(rec, 0x54));
+ 	uint64_t now = mach_absolute_time(), ns;
+ 	absolutetime_to_nanoseconds(now - sweet_fb_last_swap, &ns);
+ 	sweet_fb_last_swap = now;
+ 	if (ns < 200 * NSEC_PER_MSEC) {         /* longer: idle, not a frame gap */
+ 		sweet_fb_stat_gap[ns < 20 * NSEC_PER_MSEC ? 0 : ns < 37 * NSEC_PER_MSEC ? 1 : ns < 54 * NSEC_PER_MSEC ? 2 : 3]++;
+ 	}
++	/* 0203 bench "stat": < 12, < 20 (60/s), < 29, < 37 (30/s), < 54, longer ms; [6] = swaps */
++	sweet_fb_bench_gap[ns < 12 * NSEC_PER_MSEC ? 0 : ns < 20 * NSEC_PER_MSEC ? 1 : ns < 29 * NSEC_PER_MSEC ? 2 :
++	    ns < 37 * NSEC_PER_MSEC ? 3 : ns < 54 * NSEC_PER_MSEC ? 4 : 5]++;
++	sweet_fb_bench_gap[6]++;
+ 	IOLockWakeup(fLock, &fDirty, true);
+ 	IOLockUnlock(fLock);
+ 	if ((++sweet_fb_swap_count % 1000) == 0) {
+@@ -808,7 +825,11 @@ AppleCLCD::presentPending(void)
+ 	fDirty = false;
+ 	IOLockUnlock(fLock);
+ 	uint64_t t0 = mach_absolute_time();
++	sweet_trace_event(3, get32(rec, 0x50), 0);
+ 	present(rec);
++	sweet_trace_event(4, get32(rec, 0x50), 0);
++	memcpy(fShown, rec, sizeof(fShown));
++	fShownValid = true;
+ 	fLastPresent = t0;
+ 	sweet_fb_stat_present_abs += mach_absolute_time() - t0;
+ 	sweet_fb_stat_presents++;
+@@ -836,6 +857,58 @@ AppleCLCD::setPower(bool on)
+ 	IOLog("SWEET FB: display %s\n", on ? "on" : "off");
+ }
+ 
++/*
++ * 0203: the frame on the panel as the surfaces backboardd swapped (before
++ * the scale to the panel), into the raw dump area as section 'SHOT':
++ * u32 width, height, bytes per row, layer | BGRA rows. One section per layer.
++ */
++int
++AppleCLCD::screenshot(uint32_t tag)
++{
++	uint8_t rec[SWEET_FB_SWAP_REC_SIZE];
++	int ret = ENOENT;
++	IOLockLock(fPresentLock);
++	bool valid = fShownValid;
++	memcpy(rec, fShown, sizeof(rec));
++	IOLockUnlock(fPresentLock);
++	if (!valid) {
++		return ret;
++	}
++	uint32_t mask = get32(rec, 0x104);
++	for (uint32_t layer = 0; layer < SWEET_FB_LAYERS; layer++) {
++		uint32_t id = get32(rec, 0x54 + 4 * layer);
++		if (!(mask & (1u << layer)) || id == 0) {
++			continue;
++		}
++		SweetSurface *s = sweet_surface_copy(id);
++		uintptr_t src = s != NULL ? s->kernelAddress() : 0;
++		uint64_t bytes = s != NULL ? (uint64_t)s->bytesPerRow * s->height : 0;
++		if (src != 0 && s->memory != NULL && bytes != 0 && bytes <= (64u << 20) &&
++		    (uint64_t)s->offset + bytes <= s->memory->getLength()) {
++			uint32_t *buf = (uint32_t *)IOMallocData(16 + bytes);
++			if (buf != NULL) {
++				buf[0] = s->width;
++				buf[1] = s->height;
++				buf[2] = s->bytesPerRow;
++				buf[3] = layer;
++				memcpy(buf + 4, (const void *)(src + s->offset), bytes);
++				ret = sweet_dump_write('SHOT', tag, buf, 16 + bytes);
++				IOFreeData(buf, 16 + bytes);
++			}
++		} else {
++			IOLog("SWEET FB: screenshot: layer %u surface %u not readable\n", layer, id);
++		}
++		OSSafeReleaseNULL(s);
++	}
++	return ret;
++}
++
++int
++sweet_fb_screenshot(uint32_t tag)
++{
++	return gSweetFB != NULL ? gSweetFB->screenshot(tag) : ENXIO;
++}
++
+ void
+ AppleCLCD::present(const uint8_t *rec)
+ {
+diff --git a/iokit/Kernel/arm/SweetGPU.cpp b/iokit/Kernel/arm/SweetGPU.cpp
+index 595361c..7d11a9c 100644
+--- a/iokit/Kernel/arm/SweetGPU.cpp
++++ b/iokit/Kernel/arm/SweetGPU.cpp
+@@ -58,6 +58,9 @@ extern "C" void flush_dcache64(addr64_t addr, unsigned count, int phys);
+ extern "C" boolean_t pmap_is_modified(ppnum_t pn);
+ extern "C" void pmap_clear_modify(ppnum_t pn);
+ extern "C" boolean_t pmap_valid_page(ppnum_t pn);
++extern "C" void pmap_clear_refmod_options(ppnum_t pn, unsigned int mask, unsigned int options, void *arg);
++#define SWEET_VM_MEM_MODIFIED           0x01            /* osfmk/vm/pmap.h VM_MEM_MODIFIED */
++#define SWEET_PMAP_OPTIONS_FF_WIRED     0x10000         /* osfmk/vm/pmap.h PMAP_OPTIONS_FF_WIRED */
+ 
+ /*
+  * Push out the CPU's writes to page pa if any landed since the last call:
+@@ -67,15 +70,51 @@ extern "C" boolean_t pmap_valid_page(ppnum_t pn);
+  * not set it: bos are flushed whole when created or imported.
+  * ponytail: also tells the VM the page is clean; fine while bos are wired.
+  */
++/* 0203 bench "stat": submits, bos listed, pages looked at, pages flushed (written / unmanaged) */
++extern "C" uint64_t sweet_gpu_stat[5];
++uint64_t sweet_gpu_stat[5];
++
++/*
++ * 0203: pmap_clear_modify() leaves the bit set on a page with a wired
++ * mapping (arm_force_fast_fault skips wired PTEs and reports failure), and
++ * every bo page is wired (IOBufferMemoryDescriptor, prepared surface
++ * memory). So each submit found every page of every listed bo "written":
++ * 350-570 pages walked, cleared in vain and flushed per submit, ~15 submits
++ * a frame, 36-41% of backboardd's render thread (std1 traces). With
++ * PMAP_OPTIONS_FF_WIRED the wired mappings are write-protected too, the bit
++ * clears, and the next CPU write faults once and sets it again: only pages
++ * really written are flushed. Boot-arg sweetgpuff=0 is the old behaviour.
++ */
++static int sweet_gpu_ff = -1;
++
++static void
++clear_written(ppnum_t pn)
++{
++	if (sweet_gpu_ff < 0) {
++		int on = 1;
++		PE_parse_boot_argn("sweetgpuff", &on, sizeof(on));
++		sweet_gpu_ff = on != 0;
++		IOLog("SWEET GPU: written-page tracking of wired pages %s\n", sweet_gpu_ff ? "on" : "off (sweetgpuff=0)");
++	}
++	if (sweet_gpu_ff) {
++		pmap_clear_refmod_options(pn, SWEET_VM_MEM_MODIFIED, SWEET_PMAP_OPTIONS_FF_WIRED, NULL);
++	} else {
++		pmap_clear_modify(pn);
++	}
++}
++
+ static void
+ flush_if_written(uint64_t pa)
+ {
+ 	ppnum_t pn = (ppnum_t)(pa >> PAGE_SHIFT);
++	sweet_gpu_stat[2]++;
+ 	if (!pmap_valid_page(pn)) {             /* not managed: no modified bit, always */
+ 		flush_dcache64((addr64_t)pa, PAGE_SIZE, TRUE);
++		sweet_gpu_stat[4]++;
+ 	} else if (pmap_is_modified(pn)) {
+-		pmap_clear_modify(pn);
++		clear_written(pn);
+ 		flush_dcache64((addr64_t)pa, PAGE_SIZE, TRUE);
++		sweet_gpu_stat[3]++;
+ 	}
+ }
+ 
+@@ -435,7 +474,7 @@ SweetGPUUserClient::boImport(uint32_t id, uint64_t *out)
+ 		if (ok) {
+ 			/* lines left by the zero-fill or earlier CPU use; submits flush only written pages */
+ 			if (pmap_valid_page((ppnum_t)(pa[p] >> PAGE_SHIFT))) {
+-				pmap_clear_modify((ppnum_t)(pa[p] >> PAGE_SHIFT));
++				clear_written((ppnum_t)(pa[p] >> PAGE_SHIFT));
+ 			}
+ 			flush_dcache64((addr64_t)pa[p], PAGE_SIZE, TRUE);
+ 		}
+@@ -472,6 +511,8 @@ SweetGPUUserClient::submit(const void *in, size_t len, uint64_t *seqOut)
+ 	}
+ 	const struct sweet_gpu_ib *ib = (const struct sweet_gpu_ib *)((const char *)in + sizeof(h));
+ 	const uint32_t *handles = (const uint32_t *)(ib + h.nr_ibs);
++	sweet_gpu_stat[0]++;
++	sweet_gpu_stat[1] += h.nr_bos;
+ 	for (uint32_t i = 0; i < h.nr_bos; i++) {
+ 		struct sweet_gpu_bo *b = bo(handles[i]);
+ 		if (b == NULL) {
+diff --git a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
+index defe307..23641bc 100644
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -30,6 +30,8 @@
+ #include "IOHIDUsageTables.h"
+ 
+ extern "C" uint64_t mach_absolute_time(void);
++extern "C" void sweet_trace_event(uint32_t id, uint64_t a0, uint64_t a1);   /* 0203 tracer: 8 = touch */
++extern "C" void sweet_thermal_touch(void);     /* bsd/dev/sweet_thermal.c */
+ 
+ /* One open client: the user client and its event callback. */
+ class IOHIDEventServiceClient : public OSObject {
+@@ -539,6 +541,10 @@ SweetHIDTouch::touch(int finger, bool down, int x, int y)
+ 		IOLog("SWEET HID: touch %d %s at %d,%d%s\n", finger, down ? "down" : "up", x, y,
+ 		    fEdge[finger] ? " edge" : "");
+ 	}
++	sweet_thermal_touch();          /* 0203: interactive boost */
++	{
++		sweet_trace_event(8, (uint64_t)finger << 8 | (was != down ? 2 : 0) | (down ? 1 : 0), (uint64_t)x << 32 | (uint32_t)y);
++	}
+ 	dispatchEvent(collection);
+ 	collection->release();
+ }
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index de0e1c2..a86520b 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -1939,6 +1939,153 @@ sweet_prof_irq(arm_saved_state_t *state)
+ 		fp = ((uint64_t *)fp)[0];
+ 	}
+ }
++
++/*
++ * sweet tracer (0203): one timeline of what every CPU does, for frame-time
++ * work. bsd/dev/sweet_sample.c owns the buffer and writes it to flash.
++ * Records are 8-byte words:
++ *   w0  type | cpu << 8 | words << 16 | pid << 32
++ *   w1  mach_absolute_time
++ *   w2  thread id
++ *   w3+ payload
++ * type 1 user sample: pc, lr, return addresses (frame pointers);
++ * type 2 kernel sample: unslid pc, kernel return addresses, 0, then the
++ *        thread's user pc, lr, return addresses;
++ * type 3 context switch (w2 = thread switched to): old thread id, old state;
++ * type 4 event: id, a0, a1.
++ * Samples: every CPU takes one at the first interrupt after each
++ * sweet_trace_period (sweet_sample.c keeps a timer running on each CPU so
++ * that one arrives); the idle thread is skipped.
++ */
++#define SWEET_TRACE_UFRAMES 100
++#define SWEET_TRACE_KFRAMES 20
++uint64_t *sweet_trace_buf;
++uint32_t sweet_trace_cap;
++uint32_t _Atomic sweet_trace_pos;
++uint32_t _Atomic sweet_trace_dropped;
++volatile int sweet_trace_on;
++uint64_t sweet_trace_period;
++static uint64_t sweet_trace_next[MAX_CPUS];
++
++static inline uint64_t *
++sweet_trace_reserve(uint32_t words)
++{
++	uint32_t at = os_atomic_add_orig(&sweet_trace_pos, words, relaxed);
++	if (at > sweet_trace_cap || words > sweet_trace_cap - at) {
++		os_atomic_inc(&sweet_trace_dropped, relaxed);
++		sweet_trace_on = 0;
++		return NULL;
++	}
++	return sweet_trace_buf + at;
++}
++
++static inline void
++sweet_trace_put(uint32_t type, int pid, uint64_t tid, const uint64_t *payload, uint32_t n)
++{
++	uint64_t *r = sweet_trace_reserve(3 + n);
++	if (r == NULL) {
++		return;
++	}
++	r[1] = mach_absolute_time();
++	r[2] = tid;
++	for (uint32_t i = 0; i < n; i++) {
++		r[3 + i] = payload[i];
++	}
++	/* the header last: a reader skips records whose header is still 0 */
++	r[0] = (uint64_t)type | (uint64_t)(cpu_number() & 0xff) << 8 | (uint64_t)(3 + n) << 16 | (uint64_t)(uint32_t)pid << 32;
++}
++
++void sweet_trace_event(uint32_t id, uint64_t a0, uint64_t a1);
++void
++sweet_trace_event(uint32_t id, uint64_t a0, uint64_t a1)
++{
++	if (!sweet_trace_on) {
++		return;
++	}
++	uint64_t p[3] = {id, a0, a1};
++	thread_t th = current_thread();
++	sweet_trace_put(4, task_pid(get_threadtask(th)), thread_tid(th), p, 3);
++}
++
++void sweet_trace_switch(thread_t old, thread_t self);
++void
++sweet_trace_switch(thread_t old, thread_t self)
++{
++	if (!sweet_trace_on) {
++		return;
++	}
++	uint64_t p[2] = {old != THREAD_NULL ? thread_tid(old) : 0, old != THREAD_NULL ? (uint64_t)old->state : 0};
++	uint32_t idle = (self->state & TH_IDLE) ? 0x80000000u : 0;
++	sweet_trace_put(3, (int)((uint32_t)task_pid(get_threadtask(self)) | idle), thread_tid(self), p, 2);
++}
++
++static inline uint32_t
++sweet_trace_user_stack(arm_saved_state_t *us, uint64_t *out)
++{
++	uint32_t n = 0;
++	uint64_t fp = get_saved_state_fp(us), rec[2];
++	out[n++] = get_saved_state_pc(us);
++	out[n++] = get_saved_state_lr(us);
++	for (int d = 0; d < SWEET_TRACE_UFRAMES && sweet_prof_user_frame(fp, rec); d++) {
++		if (rec[1] == 0) {
++			break;
++		}
++		out[n++] = rec[1];
++		if (rec[0] <= fp) {
++			break;
++		}
++		fp = rec[0];
++	}
++	return n;
++}
++
++static inline void
++sweet_trace_irq(arm_saved_state_t *state)
++{
++	if (!sweet_trace_on) {
++		return;
++	}
++	int cpu = cpu_number();
++	uint64_t now = mach_absolute_time();
++	if (cpu < 0 || cpu >= MAX_CPUS || now < sweet_trace_next[cpu]) {
++		return;
++	}
++	sweet_trace_next[cpu] = now + sweet_trace_period;
++	thread_t th = current_thread();
++	if (th->state & TH_IDLE) {
++		return;
++	}
++	uint64_t p[2 + SWEET_TRACE_KFRAMES + 3 + SWEET_TRACE_UFRAMES];
++	uint32_t n = 0;
++	task_t task = get_threadtask(th);
++	if (PSR64_IS_USER(get_saved_state_cpsr(state))) {
++		n = sweet_trace_user_stack(state, p);
++		sweet_trace_put(1, task_pid(task), thread_tid(th), p, n);
++		return;
++	}
++	p[n++] = VM_KERNEL_UNSLIDE(get_saved_state_pc(state));
++	vm_offset_t lo = th->kernel_stack, hi = lo + kernel_stack_size;
++	uint64_t fp = get_saved_state_fp(state);
++	for (int d = 0; d < SWEET_TRACE_KFRAMES && fp >= lo && fp + 16 <= hi && (fp & 15) == 0; d++) {
++		uint64_t lr = ((uint64_t *)fp)[1], up = ((uint64_t *)fp)[0];
++		if (lr == 0) {
++			break;
++		}
++		p[n++] = VM_KERNEL_UNSLIDE(lr);
++		if (up <= fp) {
++			break;
++		}
++		fp = up;
++	}
++	p[n++] = 0;
++	if (task != kernel_task) {
++		arm_saved_state_t *us = find_user_regs(th);
++		if (us != NULL && is_saved_state64(us)) {
++			n += sweet_trace_user_stack(us, p + n);
++		}
++	}
++	sweet_trace_put(2, task_pid(task), thread_tid(th), p, n);
++}
+ #endif
+ 
+ #if defined(SWEET)
+@@ -1971,6 +2118,7 @@ sleh_irq(arm_saved_state_t *state)
+ 		return; /* spurious */
+ 	}
+ 	sweet_prof_irq(state);
++	sweet_trace_irq(state);
+ 	if (intid == sweet_vtimer_intid) {
+ 		sleh_interrupt_handler_prologue(state, DBG_INTR_TYPE_TIMER);
+ 		cdp->cpu_decrementer = -1; /* Large */
+diff --git a/osfmk/ipc/ipc_kmsg.c b/osfmk/ipc/ipc_kmsg.c
+index b4d1276..90f3755 100644
+--- a/osfmk/ipc/ipc_kmsg.c
++++ b/osfmk/ipc/ipc_kmsg.c
+@@ -702,6 +702,19 @@ ikm_body_sig(
+ 	}
+ }
+ 
++#if defined(SWEET)
++/*
++ * 0203: without pointer authentication this kernel signs every Mach message
++ * with SHA-256 in portable C (ccsha256_ltc: no ARMv8 SHA2 code in this
++ * build) when it is queued and hashes it again when it is received: 2.2-2.5%
++ * of all CPU time while the UI animates, 4% of backboardd's render thread
++ * (kff1 traces). The signature guards kernel message memory against
++ * corruption by an attacker; this port runs without code signing or sandbox
++ * enforcement already. Off unless boot-arg sweetikmsig=1.
++ */
++static TUNABLE(bool, sweet_ikm_sig, "sweetikmsig", false);
++#endif
++
+ static void
+ ikm_sign(ipc_kmsg_t kmsg)
+ {
+@@ -710,6 +723,13 @@ ikm_sign(ipc_kmsg_t kmsg)
+ 
+ 	zone_require(ipc_kmsg_zone, kmsg);
+ 
++#if defined(SWEET) && !__has_feature(ptrauth_calls)
++	if (!sweet_ikm_sig) {
++		kmsg->ikm_signature = 0;
++		return;
++	}
++#endif
++
+ 	ikm_init_sig(kmsg, &scratch);
+ 
+ 	/* First sign header and trailer and store a partial sig */
+@@ -758,6 +778,11 @@ ikm_validate_sig_internal(
+ 	ipc_kmsg_t kmsg,
+ 	bool       partial)
+ {
++#if defined(SWEET) && !__has_feature(ptrauth_calls)
++	if (!sweet_ikm_sig) {
++		return;
++	}
++#endif
+ 	ikm_sig_scratch_t scratch;
+ 	uintptr_t expected;
+ 	uintptr_t sig;
+diff --git a/osfmk/kern/exception.c b/osfmk/kern/exception.c
+index 0bb5871..670cd84 100644
+--- a/osfmk/kern/exception.c
++++ b/osfmk/kern/exception.c
+@@ -1040,6 +1040,46 @@ sweet_sample_task(const char *name, int pid, task_t task)
+ 	task_unlock(task);
+ }
+ 
++/*
++ * 0203 tracer metadata (bsd/dev/sweet_sample.c): one text line for the
++ * process ("P pid name mh slide") and one per thread ("T pid tid name").
++ * Returns the bytes written.
++ */
++int sweet_trace_task_meta(const char *name, int pid, task_t task, char *out, int max);
++extern void bsd_getthreadname(void *uth, char *buffer);
++
++int
++sweet_trace_task_meta(const char *name, int pid, task_t task, char *out, int max)
++{
++	uint64_t slide = 0;
++	thread_t thread;
++	int n = 0;
++	vm_shared_region_t sr = vm_shared_region_get(task);
++
++	if (sr != NULL) {
++		slide = sr->sr_slide;
++		vm_shared_region_deallocate(sr);
++	}
++	if (max < 200) {
++		return 0;
++	}
++	n += scnprintf(out + n, max - n, "P %d %s 0x%llx 0x%llx\n", pid, name, task->mach_header_vm_address, slide);
++	task_lock(task);
++	queue_iterate(&task->threads, thread, thread_t, task_threads) {
++		char tname[64] = "";
++		if (max - n < 120) {
++			break;
++		}
++		if (task != kernel_task) {
++			bsd_getthreadname(get_bsdthread_info(thread), tname);
++		}
++		tname[sizeof(tname) - 1] = 0;
++		n += scnprintf(out + n, max - n, "T %d %llu %s\n", pid, thread_tid(thread), tname[0] ? tname : "-");
++	}
++	task_unlock(task);
++	return n;
++}
++
+ /* The current thread's user frame-pointer backtrace, for one-off diagnostics. */
+ void sweet_user_backtrace(const char *tag);
+ 
+diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
+index 8e29586..fe3bd06 100644
+--- a/osfmk/kern/sched_prim.c
++++ b/osfmk/kern/sched_prim.c
+@@ -3379,6 +3379,16 @@ thread_dispatch(
+ 	assert(self == current_thread_volatile());
+ 	assert(thread != self);
+ 
++#if defined(SWEET)
++	{
++		extern volatile int sweet_trace_on;
++		extern void sweet_trace_switch(thread_t old, thread_t self);
++		if (__improbable(sweet_trace_on)) {
++			sweet_trace_switch(thread, self);
++		}
++	}
++#endif
++
+ 	if (thread != THREAD_NULL) {
+ 		/*
+ 		 * Do the perfcontrol callout for context switch.

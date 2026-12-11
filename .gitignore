@@ -42,3 +42,5 @@ CLAUDE.local.md
 NOTES.md
 AGENTS.md
 tools/bluetool-stub/out/
+# shared cache symbol table for tools/sweet-trace/trace.py (dsc-syms.py makes it)
+tools/sweet-trace/dsc-syms.pickle

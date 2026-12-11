@@ -31,6 +31,12 @@ special = {n: 'sgl_' + n[2:] for n in (
     'glDrawArrays', 'glDrawElements', 'glPixelStorei', 'glBindTexture', 'glDeleteTextures', 'glTexSubImage2D', 'glFramebufferTexture2DEXT', 'glTexParameteri', 'glClear', 'glBindFramebufferEXT')}
 
 
+# write pixels without passing eagl.c's draw / clear hooks: its unflushed-box list gives up (sgl_dirty_all)
+dirtying = {'glDrawRangeElements', 'glDrawArraysInstanced', 'glDrawElementsInstanced', 'glBlitFramebufferEXT',
+            'glCopyTexImage2D', 'glCopyTexSubImage2D', 'glCopyTexSubImage3D', 'glCopyTextureLevels',
+            'glFramebufferRenderbufferEXT', 'glFramebufferTextureLayerEXT', 'glGenerateMipmapEXT'}
+
+
 def split(param):
     """'const GLfloat *v' -> ('const GLfloat *', 'v')"""
     m = re.match(r'(.*?)(\w+)$', param)
@@ -89,7 +95,8 @@ for i in range(n):
         stmt = '%s; SGL_POST(%d);' % (call, i)
     else:
         stmt = '%s r = %s; SGL_POST(%d); return r;' % (ret, conv(call, tret, ret), i)
-    body.append('static %s w_%d(%s) { SGL_CUR(rctx); %s }' % (ret, i, decl, stmt))
+    pre = 'sgl_dirty_all(); ' if name in dirtying else ''
+    body.append('static %s w_%d(%s) { SGL_CUR(rctx); %s%s }' % (ret, i, decl, pre, stmt))
     table.append('(void *)w_%d' % i)
 
 with open(out, 'w') as f:
