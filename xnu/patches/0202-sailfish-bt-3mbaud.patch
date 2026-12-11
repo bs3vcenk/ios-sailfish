@@ -1,0 +1,359 @@
+diff --git a/bsd/dev/sailfish_bt.c b/bsd/dev/sailfish_bt.c
+index 0d66245..eed8252 100644
+--- a/bsd/dev/sailfish_bt.c
++++ b/bsd/dev/sailfish_bt.c
+@@ -188,6 +188,49 @@ bt_clocks(void)
+ 	return rcg && on;
+ }
+ 
++/*
++ * 0202: the operating speed. Boot-arg sailfishbtbaud = 115200, 921600 or
++ * 3000000 (default; A2DP needs ~350 kbit/s, 115200 carries ~92). As Linux
++ * hci_qca.c does for ROME: at 115200 send vendor command 0xfc48 with the
++ * QCA baud code, let it drain, wait 300 ms, then move the host UART (RCG
++ * at 16x the rate: 3 Mbaud = GPLL0 / 12.5 = 48 MHz, 921600 = GPLL0 *
++ * 384/15625 = 14.7456 MHz). The NVM's tag 17 then names the same code. If
++ * the controller does not answer at the new speed, the bring-up is retried
++ * after a power cycle at 115200 for the rest of the boot.
++ */
++static void bt_rx_arm(void);
++static unsigned bt_baud = 115200, bt_want_baud = 3000000;
++static bool bt_fast_failed;
++
++static uint8_t
++bt_baud_code(unsigned baud)
++{
++	return baud == 3000000 ? 14 : baud == 921600 ? 10 : 0;
++}
++
++static bool
++bt_set_host_baud(unsigned baud)
++{
++	for (int i = 0; i < 2000 && !(rd(bt_uart, U_SR) & SR_TX_EMPTY); i++) {
++		delay(10);
++	}
++	bool ok = baud == 3000000 ? bt_rcg(0x1c00c, 1, 24, 0, 0) :
++	    baud == 921600 ? bt_rcg(0x1c00c, 1, 1, 384, 15625) : bt_rcg(0x1c00c, 1, 1, 48, 15625);
++	/* stale timeout ~2.7 ms at any speed (31 characters at 115200): IPR = msb << 7 | lsb, in characters */
++	uint32_t chars = (uint32_t)((uint64_t)baud * 27 / 100000);
++	chars = MAX(chars, 31u);
++	wr(bt_uart, U_IPR, ((chars >> 5) << 7) | (chars & 31u));
++	wr(bt_uart, U_CR, CR_RESET_RX);
++	wr(bt_uart, U_CR, CR_RESET_ERR);
++	wr(bt_uart, U_CR, CR_RX_EN);
++	bt_rx_wordn = bt_rx_wordi = 0;
++	bt_rx_arm();
++	bt_baud = baud;
++	printf("SAILFISH BT: host UART at %u baud (rcg cfg %#x m %#x n %#x)%s\n", baud, rd(bt_gcc, 0x1c010),
++	    rd(bt_gcc, 0x1c014), rd(bt_gcc, 0x1c018), ok ? "" : ", RCG UPDATE STUCK");
++	return ok;
++}
++
+ static void
+ bt_uart_init(void)
+ {
+@@ -302,8 +345,40 @@ bt_uart_read(uint8_t *p, uint32_t max)
+ 	} else {
+ 		idle_polls = 0;
+ 	}
+-	uint32_t want = stale ? rd(bt_uart, U_RX_SNAP) - bt_rx_taken : UINT32_MAX;
++	uint32_t want = UINT32_MAX;
++	if (stale) {
++		uint32_t snap = rd(bt_uart, U_RX_SNAP);
++		if (snap < bt_rx_taken) {
++			/*
++			 * 0202: more words read than the transfer held (they belong to the
++			 * next one): want would wrap and the transfer never be re-armed, the
++			 * FIFO fills, RFR stops the controller for good (seen during LE scan
++			 * floods at 3 Mbaud). Resynchronise: drop the FIFO, re-arm.
++			 */
++			static unsigned resyncs;
++			if (++resyncs <= 16) {
++				printf("SAILFISH BT: rx resync %u (snap %u < taken %u)\n", resyncs, snap, bt_rx_taken);
++			}
++			wr(bt_uart, U_CR, CR_RESET_RX);
++			wr(bt_uart, U_CR, CR_RX_EN);
++			bt_rx_wordn = bt_rx_wordi = 0;
++			idle_polls = 0;
++			bt_rx_arm();
++			return n;
++		}
++		want = snap - bt_rx_taken;
++	}
+ 	for (int spin = 0; n < max && want > 0 && spin < 1000;) {
++		if (want == UINT32_MAX && (rd(bt_uart, U_ISR) & ISR_RXSTALE)) {
++			/* the transfer ended while we read: the rest by RX_TOTAL_SNAP (0202) */
++			uint32_t snap = rd(bt_uart, U_RX_SNAP);
++			stale = true;
++			want = snap >= bt_rx_taken ? snap - bt_rx_taken : 0;
++			if (snap < bt_rx_taken) {
++				break;          /* resynchronised by the next call */
++			}
++			continue;
++		}
+ 		if (!(rd(bt_uart, U_SR) & SR_RX_READY)) {
+ 			if (want == UINT32_MAX) {
+ 				break;
+@@ -555,7 +630,7 @@ bt_nvm_prepare(const uint8_t *src, uint32_t len, const uint8_t bdaddr[6])
+ 		} else if (tag == 17 && tl >= 3) {
+ 			printf("SAILFISH BT: NVM tag 17 %02x %02x %02x -> ", d[0], d[1], d[2]);
+ 			d[0] &= (uint8_t)~0x80u;             /* no software in-band sleep */
+-			d[2] = 0;                               /* stay at 115200 */
++			d[2] = bt_baud_code(bt_baud);           /* the speed we run at (0202) */
+ 			printf("%02x %02x %02x\n", d[0], d[1], d[2]);
+ 		} else if (tag == 27 && tl >= 1) {
+ 			d[0] = 0;                               /* no deep sleep */
+@@ -575,12 +650,12 @@ bt_ops_tx(const uint8_t *pkt, unsigned len)
+ 	return ok;
+ }
+ 
+-/* Stays at 115200 for now (the NVM keeps it there); termios speed requests are acknowledged, not applied. */
++/* The speed set at bring-up (0202); termios speed requests are acknowledged, not applied. */
+ static unsigned
+ bt_ops_baud(unsigned requested)
+ {
+ 	(void)requested;
+-	return 115200;
++	return bt_baud;
+ }
+ 
+ static const struct bt_hci_ops bt_ops = { bt_ops_tx, bt_ops_baud };
+@@ -601,12 +676,67 @@ bt_h4_len(const uint8_t *p, uint32_t n)
+ 	}
+ }
+ 
++static bool bt_bringup(void);
++static void bt_power_cycle(void);
++extern volatile uint32_t bt_hci_dead_cmds;
++extern volatile bool bt_hci_want_reset;
++extern void bt_hci_pend_rearm(void);
++
++/*
++ * 0202: the controller stopped answering (seen at 115200 and at 3 Mbaud,
++ * both times around LE scan enable/disable; at 3 Mbaud after two 0x00
++ * bytes, as a 115200 character looks at 3 Mbaud). Find out what it does,
++ * then power-cycle it and load the firmware again. bluetoothd sees the
++ * controller come back reset (it restarts itself if it must).
++ */
++static void
++bt_recover(bool gone)
++{
++	static unsigned recoveries;
++	uint8_t ev[300];
++	printf("SAILFISH BT: %s (%u commands unanswered): recovery %u, uart sr %#x isr %#x\n",
++	    gone ? "bluetoothd went away" : "controller silent", bt_hci_dead_cmds, ++recoveries, rd(bt_uart, U_SR), rd(bt_uart, U_ISR));
++	lck_mtx_lock(&bt_uart_lock);
++	printf("SAILFISH BT:   rx state: sr %#x isr %#x rxfs %#x snap %u taken %u dmrx %#x, mr1 %#x\n",
++	    rd(bt_uart, U_SR), rd(bt_uart, U_ISR), rd(bt_uart, U_RXFS), rd(bt_uart, U_RX_SNAP), bt_rx_taken,
++	    rd(bt_uart, U_DMRX), rd(bt_uart, U_MR1));
++	uint32_t n = bt_uart_read(ev, sizeof(ev));
++	if (n) {
++		bt_hex("  pending at the line speed", ev, n);
++	}
++	if (!gone) {
++		/* receiver stuck or controller hung? Re-arm the receiver, ask again at the line speed */
++		wr(bt_uart, U_CR, CR_RESET_ERR);
++		bt_rx_wordn = bt_rx_wordi = 0;
++		bt_rx_arm();
++		n = bt_hci(0x0c03, NULL, 0, ev, sizeof(ev), 500);
++		bt_hex(n ? "  receiver re-armed: HCI Reset at the line speed -> (CONTROLLER ALIVE)" :
++		    "  receiver re-armed: HCI Reset at the line speed ->", ev, n);
++	}
++	if (bt_baud != 115200) {
++		(void)bt_set_host_baud(115200);
++		n = bt_hci(0x0c03, NULL, 0, ev, sizeof(ev), 500);
++		bt_hex("  HCI Reset at 115200 ->", ev, n);
++	}
++	bool ok = false;
++	for (int attempt = 0; attempt < 3 && !ok; attempt++) {
++		bt_power_cycle();
++		bt_rxn = 0;
++		ok = bt_bringup();
++	}
++	bt_rxn = 0;
++	bt_hci_dead_cmds = 0;
++	bt_hci_pend_rearm();
++	lck_mtx_unlock(&bt_uart_lock);
++	printf("SAILFISH BT: recovery %u %s (%u baud)\n", recoveries, ok ? "done" : "FAILED", bt_baud);
++}
++
+ /* Controller -> bluetoothd: UART bytes as whole H4 packets into the kernel control, forever. */
+ static void
+ bt_serve(void)
+ {
+ 	bt_hci_register(&bt_ops, 0, 200);
+-	printf("SAILFISH BT: serving com.apple.uart.bluetooth (115200, RTS/CTS)\n");
++	printf("SAILFISH BT: serving com.apple.uart.bluetooth (%u baud, RTS/CTS)\n", bt_baud);
+ 	uint64_t next = bt_ms() + 10000;
+ 	uint32_t dropped = 0, pkts = 0;
+ 	for (;;) {
+@@ -639,6 +769,11 @@ bt_serve(void)
+ 			bt_rxn -= (uint32_t)n;
+ 		}
+ 		bt_hci_rx_service();
++		if (bt_hci_dead_cmds >= 2 || bt_hci_want_reset) {
++			bool gone = bt_hci_want_reset;
++			bt_hci_want_reset = false;
++			bt_recover(gone);
++		}
+ 		if (bt_ms() >= next) {
+ 			next += 10000;
+ 			bt_hci_stats_periodic(false);
+@@ -656,6 +791,9 @@ bt_serve(void)
+ static bool
+ bt_bringup(void)
+ {
++	if (bt_baud != 115200) {
++		(void)bt_set_host_baud(115200);         /* the controller starts at 115200 after a power cycle */
++	}
+ 	bt_uart_init();
+ 	printf("SAILFISH BT: uart sr %#x isr %#x mr1 %#x mr2 %#x rxfs %#x\n", rd(bt_uart, U_SR), rd(bt_uart, U_ISR),
+ 	    rd(bt_uart, U_MR1), rd(bt_uart, U_MR2), rd(bt_uart, U_RXFS));
+@@ -684,6 +822,33 @@ bt_bringup(void)
+ 			bt_hex("  then", ev, n);
+ 		}
+ 	}
++	uint8_t code = bt_baud_code(bt_want_baud);
++	if (code && !bt_fast_failed) {
++		/* 0202: operating speed, as hci_qca.c qca_set_speed() (no reply from ROME) */
++		bool sent = bt_send(0xfc48, &code, 1);
++		bt_msleep(300);
++		(void)bt_set_host_baud(bt_want_baud);
++		bt_msleep(20);
++		n = bt_uart_read(ev, sizeof(ev));
++		if (n) {
++			bt_hex("after the speed change", ev, n);
++		}
++		uint32_t m = 0;
++		if (sent && bt_send(0xfc00, ver, 1)) {
++			m = bt_event(ev, sizeof(ev), 1000);
++			if (m) {
++				bt_hex("QCA version at the new speed ->", ev, m);
++				if (bt_event(ev, sizeof(ev), 300) == 0) {
++					/* the version reply is a vendor event then a Command Complete */
++				}
++			}
++		}
++		if (m == 0) {
++			printf("SAILFISH BT: no answer at %u baud: back to 115200 after a power cycle\n", bt_want_baud);
++			bt_fast_failed = true;
++			return false;
++		}
++	}
+ 	uint32_t fwlen = 0, nvlen = 0;
+ 	const uint8_t *fw = bt_blob("BT-FW", &fwlen), *nv = bt_blob("BT-NVM", &nvlen);
+ 	/* BD_ADDR: the Wi-Fi MAC (04:d6:aa:1c:15:f2 on this phone) + 1, from the WLAN OTP is not known here: fixed for now */
+@@ -705,6 +870,16 @@ bt_bringup(void)
+ 	return ok;
+ }
+ 
++/* BT_EN low then high: the Bluetooth core from reset (at 115200) */
++static void
++bt_power_cycle(void)
++{
++	(void)sweet_pmic_write(BT_PMIC_EN, 0x40, 0x10);
++	bt_msleep(100);
++	(void)sweet_pmic_write(BT_PMIC_EN, 0x40, 0x11);
++	bt_msleep(150);
++}
++
+ static void
+ bt_thread(void *arg, wait_result_t result)
+ {
+@@ -735,11 +910,7 @@ bt_thread(void *arg, wait_result_t result)
+ 	bool ok = false;
+ 	for (int attempt = 0; attempt < 3 && !ok; attempt++) {
+ 		if (attempt) {
+-			/* power-cycle the Bluetooth core and start over */
+-			(void)sweet_pmic_write(BT_PMIC_EN, 0x40, 0x10);
+-			bt_msleep(100);
+-			(void)sweet_pmic_write(BT_PMIC_EN, 0x40, 0x11);
+-			bt_msleep(150);
++			bt_power_cycle();
+ 			printf("SAILFISH BT: bring-up attempt %d after a power cycle\n", attempt + 1);
+ 		}
+ 		ok = bt_bringup();
+@@ -757,6 +928,10 @@ sailfish_bt_start(void)
+ 	if (!on) {
+ 		return;
+ 	}
++	unsigned baud = 0;
++	if (PE_parse_boot_argn("sailfishbtbaud", &baud, sizeof(baud))) {
++		bt_want_baud = bt_baud_code(baud) || baud == 115200 ? baud : 3000000;
++	}
+ 	thread_t t;
+ 	if (kernel_thread_start(bt_thread, NULL, &t) == KERN_SUCCESS) {
+ 		thread_deallocate(t);
+diff --git a/bsd/dev/sailfish_bt_hci.c b/bsd/dev/sailfish_bt_hci.c
+index 3174e5f..f0c6edf 100644
+--- a/bsd/dev/sailfish_bt_hci.c
++++ b/bsd/dev/sailfish_bt_hci.c
+@@ -246,6 +246,11 @@ bt_pend_set(const uint8_t *cmd, unsigned len)
+ 	}
+ }
+ 
++/* 0202: commands in a row the controller left unanswered (a real answer clears it) */
++volatile uint32_t bt_hci_dead_cmds;
++/* 0202: set when bluetoothd goes away: its successor gets a controller fresh from reset */
++volatile bool bt_hci_want_reset;
++
+ static void
+ bt_pend_answered(const uint8_t *p, unsigned len)
+ {
+@@ -263,6 +268,17 @@ bt_pend_answered(const uint8_t *p, unsigned len)
+ 	}
+ 	if (op == bt_pend.op) {
+ 		os_atomic_store(&bt_pend.on, false, relaxed);
++		bt_hci_dead_cmds = 0;   /* a real answer (0202) */
++	}
++}
++
++/* 0202: the controller was being reset: a command that waited for it starts its 800 ms now */
++void bt_hci_pend_rearm(void);
++void
++bt_hci_pend_rearm(void)
++{
++	if (os_atomic_load(&bt_pend.on, acquire)) {
++		bt_pend.t = mach_absolute_time();
+ 	}
+ }
+ 
+@@ -297,6 +313,7 @@ bt_pend_check(void)
+ 	    "within %u ms, answered as success by the kernel (%u so far)\n", bt_pend.op, bt_pend.op >> 10,
+ 	    bt_pend.op & 0x3ff, bt_pend.p0, BT_CMD_WATCHDOG_MS, bt_watchdog_fired);
+ 	bt_hci_rx_packet(ev, sizeof(ev));
++	bt_hci_dead_cmds++;
+ }
+ 
+ /*
+@@ -641,6 +658,7 @@ bt_ctl_connect(kern_ctl_ref ref, struct sockaddr_ctl *sac, void **unitinfo)
+ static errno_t
+ bt_ctl_disconnect(kern_ctl_ref ref, u_int32_t unit, void *unitinfo)
+ {
++	bt_hci_want_reset = true;
+ #pragma unused(ref, unitinfo)
+ 	lck_mtx_lock(&bt_lock);
+ 	if (bt.connected && bt.conn_unit == unit) {
+diff --git a/bsd/kern/sweet_amfi.c b/bsd/kern/sweet_amfi.c
+index bd919bc..aea62e7 100644
+--- a/bsd/kern/sweet_amfi.c
++++ b/bsd/kern/sweet_amfi.c
+@@ -400,6 +400,18 @@ sweet_sandbox_priv_grant(kauth_cred_t cred __unused, int priv)
+ 	}
+ 	char name[20];
+ 	proc_selfname(name, sizeof(name));
++	/*
++	 * 0202: bluetoothd publishes each A2DP audio device through a Skywalk
++	 * user pipe (BTAudioSkywalk; the audio HAL plug-in in mediaserverd is
++	 * the other end). Denied, os_channel_create returns NULL and bluetoothd
++	 * dies in os_channel_get_fd (SIGSEGV) as a speaker connects. iOS grants
++	 * it by entitlement (com.apple.private.skywalk.register-user-pipe).
++	 */
++	if ((priv == PRIV_SKYWALK_REGISTER_USER_PIPE || priv == PRIV_SKYWALK_LOW_LATENCY_CHANNEL) &&
++	    (strcmp(name, "bluetoothd") == 0 || strcmp(name, "mediaserverd") == 0 ||
++	    strcmp(name, "audiomxd") == 0)) {
++		return 0;
++	}
+ 	for (int i = 0; i < sweet_priv_logged_count; i++) {
+ 		if (sweet_priv_logged[i].priv == priv &&
+ 		    strncmp(sweet_priv_logged[i].name, name, sizeof(name)) == 0) {
