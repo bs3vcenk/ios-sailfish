@@ -1,0 +1,65 @@
+diff --git a/iokit/Kernel/arm/hid/SweetThermalHID.cpp b/iokit/Kernel/arm/hid/SweetThermalHID.cpp
+index 1476139..5fea901 100644
+--- a/iokit/Kernel/arm/hid/SweetThermalHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetThermalHID.cpp
+@@ -62,6 +62,7 @@ static const struct {
+ 	uint32_t mask;
+ 	int mode;
+ 	bool board;
++	bool battery;
+ } gSensors[] = {
+ 	{"PMGR SOC Die Temp Sensor0", T0(3) | T0(4), MODE_INST},
+ 	{"Avg: PMGR SOC Die Temp Sensor0", T0(3) | T0(4), MODE_AVG},
+@@ -91,7 +92,7 @@ static const struct {
+ 	{"PMU tdev5", T1(4), MODE_INST, true},
+ 	{"PMU tcal", T1(5), MODE_INST, true},
+ 	{"PMU tjunc", TS_ALL, MODE_INST},
+-	{"gas gauge battery", TS_ALL, MODE_COOLEST, true},
++	{"gas gauge battery", TS_ALL, MODE_COOLEST, false, true},
+ 	{"mic1", TS_ALL, MODE_COOLEST, true},
+ 	{"mic2", TS_ALL, MODE_COOLEST, true},
+ 	{"Tarc", TS_ALL, MODE_COOLEST, true},
+@@ -101,6 +102,14 @@ static const struct {
+ 
+ static int gOffset = 150;       /* 0.1 C, die sensors */
+ static int gBoardOffset = 300;  /* 0.1 C, board sensors */
++/*
++ * 0.1 C, the battery (TG0B): thermalmonitord's lowTempMitigationLimits
++ * clamp power, the backlight included, below 27.5 / 18 / 9 C battery
++ * temperature. At the board offset it read 24-30 C and the screen stayed
++ * at the lowest brightness with the slider ignored (0188/0189); 20 C keeps
++ * it at ~34 C idle, ~40 C under load.
++ */
++static int gBatteryOffset = 200;
+ 
+ class SweetHIDTemperature : public IOHIDEventService {
+ 	OSDeclareDefaultStructors(SweetHIDTemperature);
+@@ -142,7 +151,7 @@ SweetHIDTemperature::copyEvent(IOHIDEventType type, IOHIDEvent *matching __unuse
+ 	if (t == TS_INVALID) {
+ 		return NULL;
+ 	}
+-	int reported = t - (gSensors[fIndex].board ? gBoardOffset : gOffset);
++	int reported = t - (gSensors[fIndex].battery ? gBatteryOffset : gSensors[fIndex].board ? gBoardOffset : gOffset);
+ 	sweet_thermal_hid_reads++;
+ 	if (!fRead) {
+ 		fRead = true;
+@@ -194,6 +203,7 @@ SweetThermalHID::start(IOService *provider)
+ 	}
+ 	(void)PE_parse_boot_argn("sweettherm_off", &gOffset, sizeof(gOffset));
+ 	(void)PE_parse_boot_argn("sweettherm_boff", &gBoardOffset, sizeof(gBoardOffset));
++	(void)PE_parse_boot_argn("sweettherm_toff", &gBatteryOffset, sizeof(gBatteryOffset));
+ 	unsigned started = 0;
+ 	for (unsigned i = 0; i < SENSOR_COUNT; i++) {
+ 		SweetHIDTemperature *s = OSTypeAlloc(SweetHIDTemperature);
+@@ -208,8 +218,9 @@ SweetThermalHID::start(IOService *provider)
+ 		OSSafeReleaseNULL(s);
+ 	}
+ 	registerService();
+-	IOLog("SWEET THERMAL HID: %u of %u sensors published, offset -%d.%d C (board -%d.%d C)\n", started, (unsigned)SENSOR_COUNT,
+-	    gOffset / 10, gOffset % 10, gBoardOffset / 10, gBoardOffset % 10);
++	IOLog("SWEET THERMAL HID: %u of %u sensors published, offset -%d.%d C (board -%d.%d C, battery -%d.%d C)\n", started,
++	    (unsigned)SENSOR_COUNT, gOffset / 10, gOffset % 10, gBoardOffset / 10, gBoardOffset % 10, gBatteryOffset / 10,
++	    gBatteryOffset % 10);
+ 	return true;
+ }
+ #endif /* ARM64_BOARD_CONFIG_SWEET */

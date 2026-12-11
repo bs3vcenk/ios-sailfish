@@ -1,0 +1,44 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 1ebf60c..00cc29b 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -45,6 +45,7 @@ extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */
+ #include <IOKit/IOUserClient.h>
+ #include <IOKit/IOKitKeys.h>
+ #include <IOKit/IOLib.h>
++#include <libkern/c++/OSCollectionIterator.h>
+ #include <IOKit/IOLocks.h>
+ #include <IOKit/IOWorkLoop.h>
+ #include <IOKit/IOTimerEventSource.h>
+@@ -295,7 +296,7 @@ AppleARMBacklight::setProperties(OSObject *properties)
+ 	}
+ 	OSNumber *b = OSDynamicCast(OSNumber, d->getObject("brightness"));
+ 	OSNumber *f = OSDynamicCast(OSNumber, d->getObject("FadePeriod"));
+-	if (fLogged < 40) {
++	if (fLogged < 120) {
+ 		fLogged++;
+ 		char name[32];
+ 		proc_selfname(name, sizeof(name));
+@@ -303,6 +304,22 @@ AppleARMBacklight::setProperties(OSObject *properties)
+ 		IOLog("SWEET BL: %s sets %u keys: brightness %d FadePeriod %d backlight-level %d\n", name,
+ 		    d->getCount(), b ? (int)b->unsigned32BitValue() : -1, f ? (int)f->unsigned32BitValue() : -1,
+ 		    l ? (int)l->unsigned32BitValue() : -1);
++		/* Every key with its number (or type): what else CoreBrightness sends (a cap?). */
++		OSCollectionIterator *it = OSCollectionIterator::withCollection(d);
++		OSString *key;
++		while (it != NULL && (key = OSDynamicCast(OSString, it->getNextObject())) != NULL) {
++			OSObject *o = d->getObject(key);
++			OSNumber *num = OSDynamicCast(OSNumber, o);
++			OSBoolean *bo = OSDynamicCast(OSBoolean, o);
++			if (num != NULL) {
++				IOLog("SWEET BL:   %s = %llu\n", key->getCStringNoCopy(), num->unsigned64BitValue());
++			} else if (bo != NULL) {
++				IOLog("SWEET BL:   %s = %s\n", key->getCStringNoCopy(), bo->isTrue() ? "true" : "false");
++			} else {
++				IOLog("SWEET BL:   %s = (%s)\n", key->getCStringNoCopy(), o ? o->getMetaClass()->getClassName() : "null");
++			}
++		}
++		OSSafeReleaseNULL(it);
+ 	}
+ 	if (b == NULL) {
+ 		return kIOReturnSuccess;

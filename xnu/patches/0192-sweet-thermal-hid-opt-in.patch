@@ -1,0 +1,24 @@
+diff --git a/iokit/Kernel/arm/hid/SweetThermalHID.cpp b/iokit/Kernel/arm/hid/SweetThermalHID.cpp
+index 5fea901..cc84ec9 100644
+--- a/iokit/Kernel/arm/hid/SweetThermalHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetThermalHID.cpp
+@@ -201,6 +201,19 @@ SweetThermalHID::start(IOService *provider)
+ 	if (!IOService::start(provider)) {
+ 		return false;
+ 	}
++	/*
++	 * Opt-in (sweetthermhid=1): with the sensors thermalmonitord applied
++	 * mitigations this port cannot match: the "needs to cool down" trap and,
++	 * with the board/battery sensors reported 30/20 C low, the backlight
++	 * held at its minimum with the slider ignored (bright again with all at
++	 * 15 C). The kernel governor (sweet_thermal.c) runs either way.
++	 */
++	int enabled = 0;
++	(void)PE_parse_boot_argn("sweetthermhid", &enabled, sizeof(enabled));
++	if (!enabled) {
++		IOLog("SWEET THERMAL HID: off (sweetthermhid=1 publishes the sensors for thermalmonitord)\n");
++		return true;
++	}
+ 	(void)PE_parse_boot_argn("sweettherm_off", &gOffset, sizeof(gOffset));
+ 	(void)PE_parse_boot_argn("sweettherm_boff", &gBoardOffset, sizeof(gBoardOffset));
+ 	(void)PE_parse_boot_argn("sweettherm_toff", &gBatteryOffset, sizeof(gBatteryOffset));
