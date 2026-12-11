@@ -1,0 +1,252 @@
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+index 2c83ce3..a0e5c80 100644
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -1751,6 +1751,40 @@ gfx_raise(int mhz)
+ }
+ 
+ 
++/*
++ * Thermal governor (sweet_thermal.c): gfx3d to 600, 400, 300 or 200 MHz,
++ * never above the rate boot raised it to (g_max_mhz), so the GFX rail
++ * voltage set for that rate covers it. Only the RCG divider changes (a
++ * glitch-free switch, as Linux's devfreq retunes a running GPU).
++ * Returns the rate in effect.
++ */
++int sweet_gpu_set_mhz(int mhz);
++static int g_cur_mhz;
++
++int
++sweet_gpu_set_mhz(int mhz)
++{
++	if (!g_ready) {
++		return 0;
++	}
++	if (g_cur_mhz == 0) {
++		g_cur_mhz = (int)g_max_mhz;
++	}
++	mhz = MIN(mhz, (int)g_max_mhz);
++	uint32_t field = mhz >= 600 ? 1 : mhz >= 400 ? 2 : mhz >= 300 ? 3 : 5;
++	int rate = mhz >= 600 ? 600 : mhz >= 400 ? 400 : mhz >= 300 ? 300 : 200;
++	if (rate == g_cur_mhz) {
++		return rate;
++	}
++	lck_mtx_lock(&sweet_gpu_vm_lock);
++	bool ok = gfx_clock(field);
++	lck_mtx_unlock(&sweet_gpu_vm_lock);
++	if (ok) {
++		g_cur_mhz = rate;
++	}
++	return g_cur_mhz;
++}
++
+ /* Full-screen (750x1334, pitch 3072) source-over quads: average us of 5. */
+ static uint64_t
+ quad_bench(void)
+diff --git a/bsd/dev/sweet_thermal.c b/bsd/dev/sweet_thermal.c
+index 3e436d6..be5c7e1 100644
+--- a/bsd/dev/sweet_thermal.c
++++ b/bsd/dev/sweet_thermal.c
+@@ -10,7 +10,8 @@
+  * (cpu3), the L2/L3 at TM0 7 and 12, the GPU at TM1 6/7.
+  *
+  * On the hottest sensor T the governor steps both CPU clusters through
+- * the levels below (sweet_perf_set_mhz, at the boot voltage):
++ * the levels below (sweet_perf_set_mhz, at the boot voltage; level 0 is
++ * the boot clock, also under sweetboost/sweetturbo):
+  *   T >= hard (100.0 C)                     straight to the last level
+  *   T >= up   (85.0 C), 2 s since a change  one level down in clock
+  *   T <  down (78.0 C), 5 s since a change  one level back up
+@@ -39,6 +40,7 @@ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ extern volatile int sweet_perf_clocks_ready;
+ extern uint32_t sweet_perf_get_mhz(int cluster);
+ extern bool sweet_perf_set_mhz(int cluster, uint32_t mhz);
++extern int sweet_gpu_set_mhz(int mhz);     /* sweet_gpu.c: lowers within the boot rate, returns the rate */
+ /* osfmk/kern/thread.h has it for Mach code only. */
+ extern kern_return_t kernel_thread_start_priority(thread_continue_t continuation, void *parameter,
+     integer_t priority, thread_t *new_thread);
+@@ -63,9 +65,41 @@ static int16_t ts_peak[TS_N];
+ static volatile uint32_t ts_gen;        /* odd while the arrays change */
+ static int therm_wait_chan;
+ 
+-#define LEVELS 6
+-static const uint32_t lvl_perf[LEVELS] = {1363, 1190, 1036, 883, 729, 576};
+-static const uint32_t lvl_pwr[LEVELS] = {1228, 1075, 960, 806, 652, 556};
++/*
++ * Clock steps per cluster, fastest first. Level 0 is whatever the cluster
++ * booted at (nominal 1363/1228, sweetboost or sweetturbo up to 2150/1593);
++ * each further level is the next step below it, so a throttled cluster
++ * always comes back to its boot clock.
++ */
++#define STEPS 9
++static const uint32_t step_perf[STEPS] = {2150, 1824, 1593, 1363, 1190, 1036, 883, 729, 576};
++static const uint32_t step_pwr[STEPS] = {1593, 1478, 1363, 1228, 1075, 960, 806, 652, 556};
++#define LEVELS_MAX (STEPS + 1)
++static uint32_t lvl_perf[LEVELS_MAX], lvl_pwr[LEVELS_MAX];
++static int levels;
++
++/* Level table from the boot clocks: top first, then every step below it (the shorter list repeats its last). */
++static void
++therm_levels(uint32_t top_pwr, uint32_t top_perf)
++{
++	int np = 0, nw = 0;
++	uint32_t perf[LEVELS_MAX], pwr[LEVELS_MAX];
++	perf[np++] = top_perf;
++	pwr[nw++] = top_pwr;
++	for (int i = 0; i < STEPS; i++) {
++		if (step_perf[i] < top_perf) {
++			perf[np++] = step_perf[i];
++		}
++		if (step_pwr[i] < top_pwr) {
++			pwr[nw++] = step_pwr[i];
++		}
++	}
++	levels = MAX(np, nw);
++	for (int i = 0; i < levels; i++) {
++		lvl_perf[i] = perf[MIN(i, np - 1)];
++		lvl_pwr[i] = pwr[MIN(i, nw - 1)];
++	}
++}
+ 
+ static void
+ therm_wait_ms(unsigned ms)
+@@ -196,9 +230,12 @@ therm_thread(void *arg, wait_result_t result)
+ 			top[0] = sweet_perf_get_mhz(0);
+ 			top[1] = sweet_perf_get_mhz(1);
+ 			active = top[0] != 0 && top[1] != 0;
+-			printf("SWEET THERMAL: governor %s: pwr %u perf %u MHz at start, up %d.%d down %d.%d hard %d.%d C\n",
+-			    active ? "on" : "OFF (cluster clock unknown)", top[0], top[1],
+-			    T_FMT(up), T_FMT(down), T_FMT(hard));
++			if (active) {
++				therm_levels(top[0], top[1]);
++			}
++			printf("SWEET THERMAL: governor %s: pwr %u perf %u MHz at start, %d levels down to %u/%u, up %d.%d down %d.%d hard %d.%d C\n",
++			    active ? "on" : "OFF (cluster clock unknown)", top[0], top[1], levels, active ? lvl_pwr[levels - 1] : 0,
++			    active ? lvl_perf[levels - 1] : 0, T_FMT(up), T_FMT(down), T_FMT(hard));
+ 		} else if (!active && !on && !wait) {
+ 			printf("SWEET THERMAL: governor off (sweettherm=0), sampling only\n");
+ 			wait = 1;
+@@ -208,17 +245,19 @@ therm_thread(void *arg, wait_result_t result)
+ 		if (active && t != TS_INVALID) {
+ 			int want = level;
+ 			if (t >= hard) {
+-				want = LEVELS - 1;
+-			} else if (t >= up && since >= 4 && level < LEVELS - 1) {
++				want = levels - 1;
++			} else if (t >= up && since >= 4 && level < levels - 1) {
+ 				want = level + 1;
+ 			} else if (t < down && since >= 10 && level > 0) {
+ 				want = level - 1;
+ 			}
+ 			if (want != level) {
+-				uint32_t pwr = MIN(lvl_pwr[want], top[0]), perf = MIN(lvl_perf[want], top[1]);
++				uint32_t pwr = lvl_pwr[want], perf = lvl_perf[want];
+ 				bool ok0 = sweet_perf_set_mhz(0, pwr), ok1 = sweet_perf_set_mhz(1, perf);
+-				printf("SWEET THERMAL: %d.%d C (tsens%d.%d) level %d -> %d: pwr %u perf %u MHz%s\n",
+-				    T_FMT(t), S_FMT(which), level, want, pwr, perf, ok0 && ok1 ? "" : " (PLL FAILED: cluster on aux clock)");
++				/* GPU: boot rate at levels 0-1, at most 400 MHz at 2-3, 300 from 4 on. */
++				int gpu = sweet_gpu_set_mhz(want <= 1 ? 600 : want <= 3 ? 400 : 300);
++				printf("SWEET THERMAL: %d.%d C (tsens%d.%d) level %d -> %d: pwr %u perf %u gpu %d MHz%s\n",
++				    T_FMT(t), S_FMT(which), level, want, pwr, perf, gpu, ok0 && ok1 ? "" : " (PLL FAILED: cluster on aux clock)");
+ 				level = want;
+ 				since = 0;
+ 			}
+diff --git a/iokit/Kernel/arm/hid/SweetThermalHID.cpp b/iokit/Kernel/arm/hid/SweetThermalHID.cpp
+index e619d79..1476139 100644
+--- a/iokit/Kernel/arm/hid/SweetThermalHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetThermalHID.cpp
+@@ -20,8 +20,9 @@
+  *   Tarc, NAND CH0 temp           phone has no readout for these yet
+  *
+  * A Snapdragon 821 runs far hotter than an A11 (70 C in light use, where the
+- * D20 die loop targets 80 C), so every value is reported sweettherm_off
+- * (default 150 = 15.0 C) lower than measured; the kernel log keeps raw values.
++ * D20 die loop targets 80 C), so die values are reported sweettherm_off
++ * (default 150 = 15.0 C) and board values sweettherm_boff (default 300)
++ * lower than measured; the kernel log keeps raw values.
+  *
+  * Each service logs its first read and any properties pushed to it, since
+  * thermalmonitord's own log is not visible here.
+@@ -49,10 +50,18 @@ extern "C" volatile uint32_t sweet_thermal_hid_reads;
+ 
+ enum { MODE_INST = 0, MODE_AVG = 1, MODE_PEAK = 2, MODE_COOLEST = 3 };
+ 
++/*
++ * board: a board / skin class sensor on the iPhone (PMU thermistors,
++ * battery, NAND, mics): reported sweettherm_boff below the die sensors it
++ * is fed from, since thermalmonitord builds its skin model (and the
++ * "needs to cool down" trap at ~58 C) from them; at the die offset they
++ * read 40-48 C under load and tripped the trap.
++ */
+ static const struct {
+ 	const char *name;
+ 	uint32_t mask;
+ 	int mode;
++	bool board;
+ } gSensors[] = {
+ 	{"PMGR SOC Die Temp Sensor0", T0(3) | T0(4), MODE_INST},
+ 	{"Avg: PMGR SOC Die Temp Sensor0", T0(3) | T0(4), MODE_AVG},
+@@ -75,22 +84,23 @@ static const struct {
+ 	{"ACC Temp Sensor2", T0(7) | T0(12), MODE_INST},
+ 	{"Avg: ACC Temp Sensor2", T0(7) | T0(12), MODE_AVG},
+ 	{"Max: ACC Temp Sensor2", T0(7) | T0(12), MODE_PEAK},
+-	{"PMU tdev1", T1(0), MODE_INST},
+-	{"PMU tdev2", T1(1), MODE_INST},
+-	{"PMU tdev3", T1(2), MODE_INST},
+-	{"PMU tdev4", T1(3), MODE_INST},
+-	{"PMU tdev5", T1(4), MODE_INST},
+-	{"PMU tcal", T1(5), MODE_INST},
++	{"PMU tdev1", T1(0), MODE_INST, true},
++	{"PMU tdev2", T1(1), MODE_INST, true},
++	{"PMU tdev3", T1(2), MODE_INST, true},
++	{"PMU tdev4", T1(3), MODE_INST, true},
++	{"PMU tdev5", T1(4), MODE_INST, true},
++	{"PMU tcal", T1(5), MODE_INST, true},
+ 	{"PMU tjunc", TS_ALL, MODE_INST},
+-	{"gas gauge battery", TS_ALL, MODE_COOLEST},
+-	{"mic1", TS_ALL, MODE_COOLEST},
+-	{"mic2", TS_ALL, MODE_COOLEST},
+-	{"Tarc", TS_ALL, MODE_COOLEST},
+-	{"NAND CH0 temp", TS_ALL, MODE_COOLEST},
++	{"gas gauge battery", TS_ALL, MODE_COOLEST, true},
++	{"mic1", TS_ALL, MODE_COOLEST, true},
++	{"mic2", TS_ALL, MODE_COOLEST, true},
++	{"Tarc", TS_ALL, MODE_COOLEST, true},
++	{"NAND CH0 temp", TS_ALL, MODE_COOLEST, true},
+ };
+ #define SENSOR_COUNT (sizeof(gSensors) / sizeof(gSensors[0]))
+ 
+-static int gOffset = 150;       /* 0.1 C */
++static int gOffset = 150;       /* 0.1 C, die sensors */
++static int gBoardOffset = 300;  /* 0.1 C, board sensors */
+ 
+ class SweetHIDTemperature : public IOHIDEventService {
+ 	OSDeclareDefaultStructors(SweetHIDTemperature);
+@@ -132,7 +142,7 @@ SweetHIDTemperature::copyEvent(IOHIDEventType type, IOHIDEvent *matching __unuse
+ 	if (t == TS_INVALID) {
+ 		return NULL;
+ 	}
+-	int reported = t - gOffset;
++	int reported = t - (gSensors[fIndex].board ? gBoardOffset : gOffset);
+ 	sweet_thermal_hid_reads++;
+ 	if (!fRead) {
+ 		fRead = true;
+@@ -183,6 +193,7 @@ SweetThermalHID::start(IOService *provider)
+ 		return false;
+ 	}
+ 	(void)PE_parse_boot_argn("sweettherm_off", &gOffset, sizeof(gOffset));
++	(void)PE_parse_boot_argn("sweettherm_boff", &gBoardOffset, sizeof(gBoardOffset));
+ 	unsigned started = 0;
+ 	for (unsigned i = 0; i < SENSOR_COUNT; i++) {
+ 		SweetHIDTemperature *s = OSTypeAlloc(SweetHIDTemperature);
+@@ -197,8 +208,8 @@ SweetThermalHID::start(IOService *provider)
+ 		OSSafeReleaseNULL(s);
+ 	}
+ 	registerService();
+-	IOLog("SWEET THERMAL HID: %u of %u sensors published, offset -%d.%d C\n", started, (unsigned)SENSOR_COUNT,
+-	    gOffset / 10, gOffset % 10);
++	IOLog("SWEET THERMAL HID: %u of %u sensors published, offset -%d.%d C (board -%d.%d C)\n", started, (unsigned)SENSOR_COUNT,
++	    gOffset / 10, gOffset % 10, gBoardOffset / 10, gBoardOffset % 10);
+ 	return true;
+ }
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
