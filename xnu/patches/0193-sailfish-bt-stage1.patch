@@ -1,0 +1,623 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+index f0a65fd..161c89e 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -112,6 +112,7 @@ bsd/dev/sweet_thermal.c			standard
+ bsd/dev/sweet_gpu.c			standard
+ bsd/dev/sweet_touch.c			standard
+ bsd/dev/sailfish_wlan.c			standard
++bsd/dev/sailfish_bt.c			standard
+ bsd/dev/sweet_rpm.c			standard
+ bsd/dev/sweet_rpmh.c			standard
+ bsd/dev/sweet_spmi.c			standard
+diff --git a/bsd/dev/sailfish_bt.c b/bsd/dev/sailfish_bt.c
+new file mode 100644
+index 0000000..00dd56f
+--- /dev/null
++++ b/bsd/dev/sailfish_bt.c
+@@ -0,0 +1,583 @@
++/*
++ * Pixel 1 Bluetooth, stage 1: the QCA6174 ("ROME") Bluetooth core on
++ * BLSP1 UART2, as the stock device tree describes it (bt_qca6174,
++ * uart@07570000; research/bt-recipe.md):
++ *
++ *   power    vdd-core PM8994 S3 1.3 V and vdd-xtal L30 1.8 V over the RPM,
++ *            vdd-io S4 (always on), vdd-pa rome_vreg (the Wi-Fi bring-up
++ *            switches it on, so this runs after Wi-Fi stage 1), then BT_EN
++ *            = PM8994 GPIO 19 (ppid 0xd2) high
++ *   pins     TLMM gpio41-44 function 2 (blsp_uart2), 2 mA, no pull
++ *   clocks   GCC: BLSP1 AHB vote (0x52004 bit 17), UART2 RCG (0x1c00c)
++ *            at GPLL0 * 48 / 15625 = 1.8432 MHz = 16 x 115200, branch
++ *            0x1c004
++ *   UART     UART_DM v1.4 (mainline msm_serial register map): 8N1, RTS/CTS
++ *            by hardware (MR1 RX_RDY_CTL | CTS_CTL), CSR 0xff (/16),
++ *            polled; transmit packs 4 bytes per TF word after NCF_TX,
++ *            receive reads RF words and forces a stale event for the
++ *            bytes left in the packing buffer
++ *
++ * Then HCI Reset and the Qualcomm version request (vendor command 0xfc00,
++ * EDL_PATCH_VER_REQ 0x19; ROME 3.2: product 8, ROM 0x0302, SoC 0x44), and
++ * stage 2: the rampatch (btfw32.tlv, TLV type 1) and the NVM (btnv32.bin,
++ * type 2) from the payload (BT-FW, BT-NVM), each sent whole in 243-byte
++ * segments of vendor command 0xfc00 / EDL_PATCH_TLV_REQ 0x1e, answered by a
++ * vendor event (0xff) and a Command Complete. In the NVM, before sending:
++ * tag 17 (HCI transport) byte 0 bit 7 (software in-band sleep) cleared and
++ * byte 2 (baud after the NVM is applied, stock 0x0e = 3 Mbaud) = 0
++ * (115200); tag 27 (deep sleep) = 0; tag 2 = BD_ADDR (the Wi-Fi MAC + 1).
++ * The baud change and the iOS transport come next.
++ *
++ * Boot-arg sailfishbt=1 (needs sailfishwlan=1, which powers rome_vreg).
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <kern/clock.h>
++#include <kern/thread.h>
++#include <kern/sched_prim.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++#include <pexpert/device_tree.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern vm_map_address_t phystokv(uint64_t pa);
++extern bool sweet_pmic_read(uint16_t ppid, uint8_t addr, uint8_t *out);
++extern bool sweet_pmic_write(uint16_t ppid, uint8_t addr, uint8_t val);
++extern bool sweet_rpm_smpa(unsigned smps, uint32_t uv);
++extern bool sweet_rpm_ldoa(unsigned ldo, uint32_t uv);
++
++void sailfish_bt_start(void);
++
++#define BT_PMIC_EN      0x0d2u          /* PM8994 GPIO 19 */
++#define TLMM_PA         0x01010000u
++#define GCC_PA          0x00300000u
++#define UART_PA         0x07570000u
++
++/* UART_DM (mainline drivers/tty/serial/msm_serial.c register map) */
++#define U_MR1           0x00
++#define U_MR2           0x04
++#define U_CSR           0x08            /* write */
++#define U_SR            0x08            /* read */
++#define U_CR            0x10
++#define U_IMR           0x14
++#define U_ISR           0x14
++#define U_IPR           0x18
++#define U_TFWR          0x1c
++#define U_RFWR          0x20
++#define U_DMRX          0x34
++#define U_RX_SNAP       0x38
++#define U_DMEN          0x3c
++#define U_NCF_TX        0x40
++#define U_RXFS          0x50
++#define U_TF            0x70
++#define U_RF            0x70
++#define SR_RX_READY     (1u << 0)
++#define SR_TX_READY     (1u << 2)
++#define SR_TX_EMPTY     (1u << 3)
++#define SR_OVERRUN      (1u << 4)
++#define ISR_TX_READY    (1u << 7)
++#define CR_RX_EN        (1u << 0)
++#define CR_TX_EN        (1u << 2)
++#define CR_RESET_RX     (1u << 4)
++#define CR_RESET_TX     (2u << 4)
++#define CR_RESET_ERR    (3u << 4)
++#define CR_RESET_BREAK  (4u << 4)
++#define CR_RESET_CTS    (7u << 4)
++#define CR_RESET_STALE  (8u << 4)
++#define CR_RESET_RFR    (14u << 4)
++#define CR_PROTECT_EN   (16u << 4)
++#define CR_STALE_EN     (80u << 4)
++#define CR_FORCE_STALE  (4u << 8)
++#define CR_RESET_TXRDY  (3u << 8)
++
++static vm_offset_t bt_tlmm, bt_gcc, bt_uart;
++static int bt_wait_chan;
++
++static inline uint32_t
++rd(vm_offset_t b, uint32_t o)
++{
++	return *(volatile uint32_t *)(b + o);
++}
++
++static inline void
++wr(vm_offset_t b, uint32_t o, uint32_t v)
++{
++	*(volatile uint32_t *)(b + o) = v;
++	__asm__ volatile ("dsb sy" ::: "memory");
++}
++
++static void
++bt_msleep(unsigned ms)
++{
++	uint64_t deadline;
++	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
++	(void)assert_wait_deadline(&bt_wait_chan, THREAD_UNINT, deadline);
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++static uint64_t
++bt_ms(void)
++{
++	uint64_t ns;
++	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++	return ns / NSEC_PER_MSEC;
++}
++
++/* RCG2 at GCC + cmd: source sel, half-divider field (2*div-1), M/N (0/0 = none). */
++static bool
++bt_rcg(uint32_t cmd, uint32_t src, uint32_t hid, uint32_t m, uint32_t n)
++{
++	uint32_t cfg = (src << 8) | hid;
++	if (n) {
++		uint32_t d = n;                         /* clk-rcg2: 2d clamped to [m, 2(n-m)] */
++		d = MAX(d, m);
++		d = MIN(d, 2 * (n - m));
++		wr(bt_gcc, cmd + 0x8, m & 0xffff);
++		wr(bt_gcc, cmd + 0xc, ~(n - m) & 0xffff);
++		wr(bt_gcc, cmd + 0x10, ~d & 0xffff);
++		if (m != n) {
++			cfg |= 2u << 12;                /* dual-edge M/N */
++		}
++	}
++	wr(bt_gcc, cmd + 0x4, cfg);
++	wr(bt_gcc, cmd, rd(bt_gcc, cmd) | 1u);  /* update */
++	for (int i = 0; i < 500; i++) {
++		if (!(rd(bt_gcc, cmd) & 1u)) {
++			return true;
++		}
++		delay(1);
++	}
++	return false;
++}
++
++static bool
++bt_clocks(void)
++{
++	wr(bt_gcc, 0x52004, rd(bt_gcc, 0x52004) | (1u << 17));     /* BLSP1 AHB vote */
++	bool rcg = bt_rcg(0x1c00c, 1, 1, 48, 15625);                /* GPLL0 600 MHz * 48/15625 = 1.8432 MHz */
++	wr(bt_gcc, 0x1c004, rd(bt_gcc, 0x1c004) | 1u);
++	bool on = false;
++	for (int i = 0; i < 500 && !on; i++) {
++		on = !(rd(bt_gcc, 0x1c004) & (1u << 31));
++		delay(1);
++	}
++	printf("SAILFISH BT: clocks: ahb vote %#x, uart2 rcg %s cfg %#x m %#x n %#x d %#x, cbcr %#x (%s), ahb cbcr %#x\n",
++	    rd(bt_gcc, 0x52004), rcg ? "updated" : "UPDATE STUCK", rd(bt_gcc, 0x1c010), rd(bt_gcc, 0x1c014),
++	    rd(bt_gcc, 0x1c018), rd(bt_gcc, 0x1c01c), rd(bt_gcc, 0x1c004), on ? "on" : "STILL OFF", rd(bt_gcc, 0x17004));
++	return rcg && on;
++}
++
++static void
++bt_uart_init(void)
++{
++	wr(bt_uart, U_IPR, 0x1f | (0x3ff << 7));        /* stale timeout */
++	wr(bt_uart, U_RFWR, 48);
++	wr(bt_uart, U_TFWR, 10);
++	wr(bt_uart, U_CR, CR_PROTECT_EN);
++	wr(bt_uart, U_CR, CR_RESET_RX);
++	wr(bt_uart, U_CR, CR_RESET_TX);
++	wr(bt_uart, U_CR, CR_RESET_ERR);
++	wr(bt_uart, U_CR, CR_RESET_BREAK);
++	wr(bt_uart, U_CR, CR_RESET_CTS);
++	wr(bt_uart, U_CR, CR_RESET_RFR);
++	wr(bt_uart, U_DMEN, 0);
++	wr(bt_uart, U_MR2, (3u << 4) | (1u << 2));      /* 8 bits, 1 stop, no parity */
++	wr(bt_uart, U_MR1, (1u << 7) | (1u << 6) | 40); /* auto RFR at 40 words, CTS flow control */
++	wr(bt_uart, U_CSR, 0xff);                       /* clock / 16 */
++	wr(bt_uart, U_IMR, 0);
++	wr(bt_uart, U_CR, CR_TX_EN | CR_RX_EN);
++	wr(bt_uart, U_CR, CR_RESET_STALE);
++	wr(bt_uart, U_DMRX, 0xffffff);
++	wr(bt_uart, U_CR, CR_STALE_EN);
++}
++
++/* One transfer: NCF_TX bytes, packed 4 per TF word. */
++static bool
++bt_uart_write1(const uint8_t *p, uint32_t n)
++{
++	uint64_t end = bt_ms() + 1000;
++	while (!(rd(bt_uart, U_SR) & SR_TX_EMPTY)) {
++		if (bt_ms() > end) {
++			return false;
++		}
++	}
++	wr(bt_uart, U_CR, CR_RESET_TXRDY);
++	wr(bt_uart, U_NCF_TX, n);
++	(void)rd(bt_uart, U_NCF_TX);
++	for (uint32_t i = 0; i < n; i += 4) {
++		uint32_t w = 0;
++		for (uint32_t k = 0; k < 4 && i + k < n; k++) {
++			w |= (uint32_t)p[i + k] << (8 * k);
++		}
++		while (!(rd(bt_uart, U_SR) & SR_TX_READY)) {
++			if (bt_ms() > end) {
++				return false;
++			}
++		}
++		wr(bt_uart, U_TF, w);
++	}
++	return true;
++}
++
++/* Transfers of at most 64 bytes (a 247-byte command in one went unanswered). */
++static uint32_t bt_tx_chunks;
++
++static bool
++bt_uart_write(const uint8_t *p, uint32_t n)
++{
++	for (uint32_t off = 0; off < n; off += 64) {
++		if (!bt_uart_write1(p + off, MIN(64u, n - off))) {
++			return false;
++		}
++		bt_tx_chunks++;
++	}
++	return true;
++}
++
++/* Bytes received so far, up to max (no waiting). */
++static uint32_t
++bt_uart_read(uint8_t *p, uint32_t max)
++{
++	uint32_t n = 0;
++	while (n + 4 <= max && (rd(bt_uart, U_SR) & SR_RX_READY)) {
++		uint32_t w = rd(bt_uart, U_RF);
++		for (int k = 0; k < 4; k++) {
++			p[n++] = (uint8_t)(w >> (8 * k));
++		}
++	}
++	if (n + 4 <= max && !(rd(bt_uart, U_SR) & SR_RX_READY)) {
++		uint32_t left = (rd(bt_uart, U_RXFS) >> 7) & 7u;
++		if (left) {
++			wr(bt_uart, U_CR, CR_FORCE_STALE);
++			uint32_t w = rd(bt_uart, U_RF);
++			for (uint32_t k = 0; k < left && k < 4; k++) {
++				p[n++] = (uint8_t)(w >> (8 * k));
++			}
++			wr(bt_uart, U_CR, CR_RESET_STALE);
++			wr(bt_uart, U_DMRX, 0xffffff);
++			wr(bt_uart, U_CR, CR_STALE_EN);
++		}
++	}
++	if (rd(bt_uart, U_SR) & SR_OVERRUN) {
++		printf("SAILFISH BT: rx overrun\n");
++		wr(bt_uart, U_CR, CR_RESET_ERR);
++	}
++	return n;
++}
++
++static void
++bt_hex(const char *what, const uint8_t *p, uint32_t n)
++{
++	char line[3 * 48 + 1];
++	uint32_t m = 0;
++	for (uint32_t i = 0; i < n && i < 48; i++) {
++		m += snprintf(line + m, sizeof(line) - m, "%02x ", p[i]);
++	}
++	line[m ? m - 1 : 0] = 0;
++	printf("SAILFISH BT: %s (%u bytes): %s%s\n", what, n, line, n > 48 ? " ..." : "");
++}
++
++/* One HCI command, then whatever arrives within ms (an event is enough to stop). */
++static uint32_t
++bt_hci(uint16_t op, const uint8_t *param, uint8_t plen, uint8_t *ev, uint32_t evmax, unsigned ms)
++{
++	uint8_t pkt[4 + 255];
++	pkt[0] = 1;
++	pkt[1] = (uint8_t)op;
++	pkt[2] = (uint8_t)(op >> 8);
++	pkt[3] = plen;
++	memcpy(pkt + 4, param, plen);
++	if (!bt_uart_write(pkt, 4u + plen)) {
++		printf("SAILFISH BT: command %#06x: TX stuck (sr %#x)\n", op, rd(bt_uart, U_SR));
++		return 0;
++	}
++	uint32_t n = 0;
++	for (uint64_t end = bt_ms() + ms; bt_ms() < end;) {
++		n += bt_uart_read(ev + n, evmax - n);
++		if (n >= 3 && ev[0] == 4 && n >= 3u + ev[2]) {
++			break;                          /* one complete event */
++		}
++		bt_msleep(2);
++	}
++	return n;
++}
++
++/* Received bytes not yet handed out as packets. */
++static uint8_t bt_rx[1024];
++static uint32_t bt_rxn;
++
++/* The next complete HCI event (H4 type 4) within ms, into ev; 0 on timeout. Other bytes are logged and dropped. */
++static uint32_t
++bt_event(uint8_t *ev, uint32_t max, unsigned ms)
++{
++	uint64_t end = bt_ms() + ms;
++	for (;;) {
++		while (bt_rxn && bt_rx[0] != 4) {
++			uint32_t skip = 1;
++			while (skip < bt_rxn && bt_rx[skip] != 4) {
++				skip++;
++			}
++			bt_hex("dropped (not an event)", bt_rx, skip);
++			memmove(bt_rx, bt_rx + skip, bt_rxn - skip);
++			bt_rxn -= skip;
++		}
++		if (bt_rxn >= 3 && bt_rxn >= 3u + bt_rx[2]) {
++			uint32_t n = 3u + bt_rx[2];
++			memcpy(ev, bt_rx, MIN(n, max));
++			memmove(bt_rx, bt_rx + n, bt_rxn - n);
++			bt_rxn -= n;
++			return MIN(n, max);
++		}
++		if (bt_ms() >= end) {
++			return 0;
++		}
++		uint32_t got = bt_uart_read(bt_rx + bt_rxn, sizeof(bt_rx) - bt_rxn);
++		bt_rxn += got;
++		if (!got) {
++			bt_msleep(1);
++		}
++	}
++}
++
++static bool
++bt_send(uint16_t op, const uint8_t *param, uint8_t plen)
++{
++	uint8_t pkt[4 + 255];
++	pkt[0] = 1;
++	pkt[1] = (uint8_t)op;
++	pkt[2] = (uint8_t)(op >> 8);
++	pkt[3] = plen;
++	memcpy(pkt + 4, param, plen);
++	if (!bt_uart_write(pkt, 4u + plen)) {
++		printf("SAILFISH BT: command %#06x: TX stuck (sr %#x)\n", op, rd(bt_uart, U_SR));
++		return false;
++	}
++	return true;
++}
++
++/* A command and its Command Complete (status in ev[6]); other events before it logged. */
++static uint32_t
++bt_cmd(uint16_t op, const uint8_t *param, uint8_t plen, uint8_t *ev, uint32_t max)
++{
++	if (!bt_send(op, param, plen)) {
++		return 0;
++	}
++	for (int i = 0; i < 4; i++) {
++		uint32_t n = bt_event(ev, max, 1000);
++		if (n == 0) {
++			return 0;
++		}
++		if (n >= 6 && ev[1] == 0x0e && (ev[4] | ev[5] << 8) == op) {
++			return n;
++		}
++		bt_hex("event while waiting", ev, n);
++	}
++	return 0;
++}
++
++/*
++ * A firmware file (TLV) to the controller in EDL_PATCH_TLV_REQ segments.
++ * A rampatch (type 1) header carries the download mode (byte 10 after the
++ * type/length word): 0 every segment answered by a vendor event and a
++ * Command Complete, 1 no vendor event, 2 no Command Complete, 3 neither
++ * (btfw32.tlv); the last segment is always answered (as Linux btqca.c).
++ */
++static bool
++bt_download(const char *what, const uint8_t *data, uint32_t len)
++{
++	uint8_t seg[2 + 243], ev[64];
++	uint32_t n_seg = 0, bad = 0;
++	uint64_t t0 = bt_ms();
++	uint32_t mode = (data[0] == 1 && len > 14) ? data[14] : 0;
++	printf("SAILFISH BT: %s: TLV type %u, download mode %u\n", what, data[0], mode);
++	for (uint32_t off = 0; off < len; off += 243, n_seg++) {
++		uint32_t sz = MIN(243u, len - off);
++		bool last = off + sz >= len;
++		seg[0] = 0x1e;
++		seg[1] = (uint8_t)sz;
++		memcpy(seg + 2, data + off, sz);
++		if (!bt_send(0xfc00, seg, (uint8_t)(2 + sz))) {
++			return false;
++		}
++		bool want_vse = last || !(mode & 1u), want_cc = last || !(mode & 2u);
++		if (!want_vse && !want_cc) {
++			continue;
++		}
++		bool vse = !want_vse, cc = !want_cc;
++		for (uint64_t end = bt_ms() + 1000; !(vse && cc) && bt_ms() < end;) {
++			uint32_t n = bt_event(ev, sizeof(ev), 200);
++			if (n >= 6 && ev[1] == 0xff) {
++				vse = true;
++				/* {cresp, rtype 0x04 = TLV download response, status} */
++				if (n < 6 || ev[5] != 0) {
++					bad++;
++					if (bad <= 3) {
++						bt_hex("download: vendor event", ev, n);
++					}
++				}
++			} else if (n >= 6 && ev[1] == 0x0e) {
++				cc = true;
++				if (n < 7 || ev[6] != 0) {
++					bad++;
++					bt_hex("download: command complete", ev, n);
++				}
++			} else if (n) {
++				bt_hex("download: other event", ev, n);
++			} else if (vse || cc) {
++				break;                  /* one of the two, nothing more coming */
++			}
++		}
++		if (n_seg == 0 || (!vse && !cc)) {
++			printf("SAILFISH BT: %s segment %u at %u: vse %d cc %d (uart sr %#x isr %#x, %u tx chunks)\n", what, n_seg, off,
++			    vse, cc, rd(bt_uart, U_SR), rd(bt_uart, U_ISR), bt_tx_chunks);
++		}
++		if (!vse && !cc) {
++			return false;
++		}
++		if (last) {
++			printf("SAILFISH BT: %s last segment %u: vse %d cc %d\n", what, n_seg, vse, cc);
++		}
++	}
++	printf("SAILFISH BT: %s: %u bytes in %u segments, %llu ms, %u bad replies\n", what, len, n_seg, bt_ms() - t0, bad);
++	return bad == 0;
++}
++
++/* A firmware file from the payload (/chosen/memory-map NAME = {pa, len}). */
++static const uint8_t *
++bt_blob(const char *name, uint32_t *len)
++{
++	DTEntry node;
++	uint64_t const *v;
++	unsigned int size;
++	if (SecureDTLookupEntry(NULL, "/chosen/memory-map", &node) != kSuccess ||
++	    SecureDTGetProperty(node, name, (void const **)&v, &size) != kSuccess || size != 16) {
++		return NULL;
++	}
++	*len = (uint32_t)v[1];
++	return (const uint8_t *)phystokv(v[0]);
++}
++
++/* The NVM with our edits (copy). */
++static uint8_t bt_nvm[4096];
++
++static bool
++bt_nvm_prepare(const uint8_t *src, uint32_t len, const uint8_t bdaddr[6])
++{
++	if (len > sizeof(bt_nvm) || len < 4 || (src[0] & 0xff) != 2) {
++		return false;
++	}
++	memcpy(bt_nvm, src, len);
++	uint32_t end = 4 + MIN(len - 4, (uint32_t)(bt_nvm[1] | bt_nvm[2] << 8 | bt_nvm[3] << 16));
++	for (uint32_t i = 4; i + 12 <= end;) {
++		uint16_t tag = (uint16_t)(bt_nvm[i] | bt_nvm[i + 1] << 8), tl = (uint16_t)(bt_nvm[i + 2] | bt_nvm[i + 3] << 8);
++		uint8_t *d = bt_nvm + i + 12;
++		if (i + 12 + tl > end) {
++			break;
++		}
++		if (tag == 2 && tl == 6) {
++			for (int k = 0; k < 6; k++) {
++				d[k] = bdaddr[5 - k];           /* little endian */
++			}
++		} else if (tag == 17 && tl >= 3) {
++			printf("SAILFISH BT: NVM tag 17 %02x %02x %02x -> ", d[0], d[1], d[2]);
++			d[0] &= (uint8_t)~0x80u;             /* no software in-band sleep */
++			d[2] = 0;                               /* stay at 115200 */
++			printf("%02x %02x %02x\n", d[0], d[1], d[2]);
++		} else if (tag == 27 && tl >= 1) {
++			d[0] = 0;                               /* no deep sleep */
++		}
++		i += 12u + tl;
++	}
++	return true;
++}
++
++static void
++bt_thread(void *arg, wait_result_t result)
++{
++	(void)arg;
++	(void)result;
++	bt_tlmm = ml_io_map(TLMM_PA, 0x300000);
++	bt_gcc = ml_io_map(GCC_PA, 0x90000);
++	bt_uart = ml_io_map(UART_PA, 0x1000);
++	if (!bt_tlmm || !bt_gcc || !bt_uart) {
++		printf("SAILFISH BT: MMIO map failed\n");
++		return;
++	}
++	bool s3 = sweet_rpm_smpa(3, 1300000), l30 = sweet_rpm_ldoa(30, 1800000);
++	uint8_t mode = 0;
++	(void)sweet_pmic_read(BT_PMIC_EN, 0x40, &mode);
++	bool en = sweet_pmic_write(BT_PMIC_EN, 0x40, 0x11);     /* digital output, high */
++	printf("SAILFISH BT: rails S3 1.3 V %s, L30 1.8 V %s; BT_EN mode %#x -> 0x11 %s\n", s3 ? "ok" : "FAILED",
++	    l30 ? "ok" : "FAILED", mode, en ? "ok" : "WRITE FAILED");
++	bt_msleep(150);
++	for (uint32_t g = 41; g <= 44; g++) {
++		wr(bt_tlmm, 0x1000 * g, 2u << 2);       /* function 2, 2 mA, no pull */
++	}
++	printf("SAILFISH BT: pins 41-44 cfg %#x %#x %#x %#x\n", rd(bt_tlmm, 0x29000), rd(bt_tlmm, 0x2a000),
++	    rd(bt_tlmm, 0x2b000), rd(bt_tlmm, 0x2c000));
++	if (!bt_clocks()) {
++		return;
++	}
++	bt_uart_init();
++	printf("SAILFISH BT: uart sr %#x isr %#x mr1 %#x mr2 %#x rxfs %#x\n", rd(bt_uart, U_SR), rd(bt_uart, U_ISR),
++	    rd(bt_uart, U_MR1), rd(bt_uart, U_MR2), rd(bt_uart, U_RXFS));
++	uint8_t ev[300];
++	uint32_t n = bt_uart_read(ev, sizeof(ev));     /* anything the chip sent on its own */
++	if (n) {
++		bt_hex("unsolicited", ev, n);
++	}
++	for (int attempt = 0; attempt < 3; attempt++) {
++		n = bt_hci(0x0c03, NULL, 0, ev, sizeof(ev), 1000);
++		bt_hex("HCI Reset ->", ev, n);
++		if (n >= 7 && ev[0] == 4 && ev[1] == 0x0e) {
++			break;
++		}
++		bt_msleep(200);
++	}
++	bt_rxn = 0;
++	n = bt_uart_read(bt_rx, sizeof(bt_rx));         /* leftovers of the reset replies */
++	if (n) {
++		bt_hex("leftover", bt_rx, n);
++	}
++	static const uint8_t ver[] = { 0x19 };          /* EDL_PATCH_VER_REQ */
++	if (bt_send(0xfc00, ver, 1) && (n = bt_event(ev, sizeof(ev), 1000)) != 0) {
++		bt_hex("QCA version ->", ev, n);
++		if ((n = bt_event(ev, sizeof(ev), 300)) != 0) {
++			bt_hex("  then", ev, n);
++		}
++	}
++	uint32_t fwlen = 0, nvlen = 0;
++	const uint8_t *fw = bt_blob("BT-FW", &fwlen), *nv = bt_blob("BT-NVM", &nvlen);
++	/* BD_ADDR: the Wi-Fi MAC (04:d6:aa:1c:15:f2 on this phone) + 1, from the WLAN OTP is not known here: fixed for now */
++	static const uint8_t bdaddr[6] = { 0x04, 0xd6, 0xaa, 0x1c, 0x15, 0xf3 };
++	if (!fw || !nv || !bt_nvm_prepare(nv, nvlen, bdaddr)) {
++		printf("SAILFISH BT: no firmware in the payload (BT-FW %u bytes, BT-NVM %u bytes)\n", fwlen, nvlen);
++		return;
++	}
++	bool ok = bt_download("rampatch", fw, fwlen) && bt_download("NVM", bt_nvm, nvlen);
++	printf("SAILFISH BT: firmware download %s\n", ok ? "done" : "FAILED");
++	bt_msleep(100);
++	n = bt_cmd(0x0c03, NULL, 0, ev, sizeof(ev));
++	bt_hex("HCI Reset ->", ev, n);
++	n = bt_cmd(0x1001, NULL, 0, ev, sizeof(ev));
++	bt_hex("Read Local Version ->", ev, n);
++	n = bt_cmd(0x1009, NULL, 0, ev, sizeof(ev));
++	bt_hex("Read BD_ADDR ->", ev, n);
++	printf("SAILFISH BT: stage 2 done (uart sr %#x)\n", rd(bt_uart, U_SR));
++}
++
++void
++sailfish_bt_start(void)
++{
++	int on = 0;
++	(void)PE_parse_boot_argn("sailfishbt", &on, sizeof(on));
++	if (!on) {
++		return;
++	}
++	thread_t t;
++	if (kernel_thread_start(bt_thread, NULL, &t) == KERN_SUCCESS) {
++		thread_deallocate(t);
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/bsd/dev/sailfish_wlan.c b/bsd/dev/sailfish_wlan.c
+index 622c33c..8c387d9 100644
+--- a/bsd/dev/sailfish_wlan.c
++++ b/bsd/dev/sailfish_wlan.c
+@@ -1457,6 +1457,7 @@ static uint32_t wl_txc_status;
+ static uint8_t wl_eapol[512];                   /* last EAPOL-Key frame received */
+ static uint32_t wl_eapol_len;
+ static bool wl_net_up;                          /* connected: data frames go to the IOKit interface */
++extern void sailfish_bt_start(void);            /* bsd/dev/sailfish_bt.c (boot-arg sailfishbt=1) */
+ extern bool sailfish_wlan_iokit_attach(const uint8_t *mac);    /* iokit/Kernel/arm/SailfishWLAN.cpp */
+ extern void sailfish_wlan_iokit_link(bool up);
+ extern void sailfish_wlan_iokit_input(mbuf_t m);
+@@ -3815,6 +3816,9 @@ wl_thread(__unused void *arg, __unused wait_result_t wr_)
+ 		if (ok) {
+ 			ok = wl_stage3();
+ 			printf("SAILFISH WLAN: stage 3 %s\n", ok ? "done: WMI ready" : "FAILED");
++			if (ok) {
++				sailfish_bt_start();    /* sailfish_bt.c: needs rome_vreg, which stage 1 switched on */
++			}
+ 			/* The interface appears with the MAC (link down until connected); IOKit may go quiet. */
+ 			/*
+ 			 * SailfishWLAN may not be matched yet on a slow (throttled) boot:
