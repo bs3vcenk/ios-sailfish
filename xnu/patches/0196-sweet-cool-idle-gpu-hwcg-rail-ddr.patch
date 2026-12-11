@@ -1,0 +1,377 @@
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+index a0e5c80..4ed58f9 100644
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -1193,6 +1193,129 @@ blend_cpu(const uint32_t *src, uint32_t *dst, uint32_t n)
+ }
+ 
+ /* gfx3d RCG = GPLL0 (600 MHz) / div, div in half steps (field 2*div - 1). */
++/*
++ * Hardware clock gating, Linux a5xx_set_hwcg (a5xx_hwcg[], the A530 table;
++ * offsets from Mesa's a5xx.xml). Without it every GPU block stays clocked
++ * at the gfx3d rate while idle: the 0195 daily image (600 MHz, 1015 mV)
++ * heated the SoC from 45 to 115 C overnight with the screen off and the
++ * TSENS reset ended the session. Boot-arg sweetgpuhwcg=0 leaves it off.
++ */
++static const struct {
++	uint16_t reg;
++	uint32_t val;
++} a530_hwcg[] = {
++	{0x0068, 0x02222222},	/* RBBM_CLOCK_CNTL_SP0 */
++	{0x0069, 0x02222222},	/* RBBM_CLOCK_CNTL_SP1 */
++	{0x006a, 0x02222222},	/* RBBM_CLOCK_CNTL_SP2 */
++	{0x006b, 0x02222222},	/* RBBM_CLOCK_CNTL_SP3 */
++	{0x006c, 0x02222220},	/* RBBM_CLOCK_CNTL2_SP0 */
++	{0x006d, 0x02222220},	/* RBBM_CLOCK_CNTL2_SP1 */
++	{0x006e, 0x02222220},	/* RBBM_CLOCK_CNTL2_SP2 */
++	{0x006f, 0x02222220},	/* RBBM_CLOCK_CNTL2_SP3 */
++	{0x0070, 0x0000F3CF},	/* RBBM_CLOCK_HYST_SP0 */
++	{0x0071, 0x0000F3CF},	/* RBBM_CLOCK_HYST_SP1 */
++	{0x0072, 0x0000F3CF},	/* RBBM_CLOCK_HYST_SP2 */
++	{0x0073, 0x0000F3CF},	/* RBBM_CLOCK_HYST_SP3 */
++	{0x0074, 0x00000080},	/* RBBM_CLOCK_DELAY_SP0 */
++	{0x0075, 0x00000080},	/* RBBM_CLOCK_DELAY_SP1 */
++	{0x0076, 0x00000080},	/* RBBM_CLOCK_DELAY_SP2 */
++	{0x0077, 0x00000080},	/* RBBM_CLOCK_DELAY_SP3 */
++	{0x004a, 0x22222222},	/* RBBM_CLOCK_CNTL_TP0 */
++	{0x004b, 0x22222222},	/* RBBM_CLOCK_CNTL_TP1 */
++	{0x004c, 0x22222222},	/* RBBM_CLOCK_CNTL_TP2 */
++	{0x004d, 0x22222222},	/* RBBM_CLOCK_CNTL_TP3 */
++	{0x004e, 0x22222222},	/* RBBM_CLOCK_CNTL2_TP0 */
++	{0x004f, 0x22222222},	/* RBBM_CLOCK_CNTL2_TP1 */
++	{0x0050, 0x22222222},	/* RBBM_CLOCK_CNTL2_TP2 */
++	{0x0051, 0x22222222},	/* RBBM_CLOCK_CNTL2_TP3 */
++	{0x0052, 0x00002222},	/* RBBM_CLOCK_CNTL3_TP0 */
++	{0x0053, 0x00002222},	/* RBBM_CLOCK_CNTL3_TP1 */
++	{0x0054, 0x00002222},	/* RBBM_CLOCK_CNTL3_TP2 */
++	{0x0055, 0x00002222},	/* RBBM_CLOCK_CNTL3_TP3 */
++	{0x00b0, 0x77777777},	/* RBBM_CLOCK_HYST_TP0 */
++	{0x00b1, 0x77777777},	/* RBBM_CLOCK_HYST_TP1 */
++	{0x00b2, 0x77777777},	/* RBBM_CLOCK_HYST_TP2 */
++	{0x00b3, 0x77777777},	/* RBBM_CLOCK_HYST_TP3 */
++	{0x00b4, 0x77777777},	/* RBBM_CLOCK_HYST2_TP0 */
++	{0x00b5, 0x77777777},	/* RBBM_CLOCK_HYST2_TP1 */
++	{0x00b6, 0x77777777},	/* RBBM_CLOCK_HYST2_TP2 */
++	{0x00b7, 0x77777777},	/* RBBM_CLOCK_HYST2_TP3 */
++	{0x00b8, 0x00007777},	/* RBBM_CLOCK_HYST3_TP0 */
++	{0x00b9, 0x00007777},	/* RBBM_CLOCK_HYST3_TP1 */
++	{0x00ba, 0x00007777},	/* RBBM_CLOCK_HYST3_TP2 */
++	{0x00bb, 0x00007777},	/* RBBM_CLOCK_HYST3_TP3 */
++	{0x00a4, 0x11111111},	/* RBBM_CLOCK_DELAY_TP0 */
++	{0x00a5, 0x11111111},	/* RBBM_CLOCK_DELAY_TP1 */
++	{0x00a6, 0x11111111},	/* RBBM_CLOCK_DELAY_TP2 */
++	{0x00a7, 0x11111111},	/* RBBM_CLOCK_DELAY_TP3 */
++	{0x00a8, 0x11111111},	/* RBBM_CLOCK_DELAY2_TP0 */
++	{0x00a9, 0x11111111},	/* RBBM_CLOCK_DELAY2_TP1 */
++	{0x00aa, 0x11111111},	/* RBBM_CLOCK_DELAY2_TP2 */
++	{0x00ab, 0x11111111},	/* RBBM_CLOCK_DELAY2_TP3 */
++	{0x00ac, 0x00001111},	/* RBBM_CLOCK_DELAY3_TP0 */
++	{0x00ad, 0x00001111},	/* RBBM_CLOCK_DELAY3_TP1 */
++	{0x00ae, 0x00001111},	/* RBBM_CLOCK_DELAY3_TP2 */
++	{0x00af, 0x00001111},	/* RBBM_CLOCK_DELAY3_TP3 */
++	{0x005a, 0x22222222},	/* RBBM_CLOCK_CNTL_UCHE */
++	{0x005b, 0x22222222},	/* RBBM_CLOCK_CNTL2_UCHE */
++	{0x005c, 0x22222222},	/* RBBM_CLOCK_CNTL3_UCHE */
++	{0x005d, 0x00222222},	/* RBBM_CLOCK_CNTL4_UCHE */
++	{0x005e, 0x00444444},	/* RBBM_CLOCK_HYST_UCHE */
++	{0x005f, 0x00000002},	/* RBBM_CLOCK_DELAY_UCHE */
++	{0x0078, 0x22222222},	/* RBBM_CLOCK_CNTL_RB0 */
++	{0x0079, 0x22222222},	/* RBBM_CLOCK_CNTL_RB1 */
++	{0x007a, 0x22222222},	/* RBBM_CLOCK_CNTL_RB2 */
++	{0x007b, 0x22222222},	/* RBBM_CLOCK_CNTL_RB3 */
++	{0x007c, 0x00222222},	/* RBBM_CLOCK_CNTL2_RB0 */
++	{0x007d, 0x00222222},	/* RBBM_CLOCK_CNTL2_RB1 */
++	{0x007e, 0x00222222},	/* RBBM_CLOCK_CNTL2_RB2 */
++	{0x007f, 0x00222222},	/* RBBM_CLOCK_CNTL2_RB3 */
++	{0x0082, 0x00022220},	/* RBBM_CLOCK_CNTL_CCU0 */
++	{0x0083, 0x00022220},	/* RBBM_CLOCK_CNTL_CCU1 */
++	{0x0084, 0x00022220},	/* RBBM_CLOCK_CNTL_CCU2 */
++	{0x0085, 0x00022220},	/* RBBM_CLOCK_CNTL_CCU3 */
++	{0x008a, 0x05522222},	/* RBBM_CLOCK_CNTL_RAC */
++	{0x008b, 0x00505555},	/* RBBM_CLOCK_CNTL2_RAC */
++	{0x0086, 0x04040404},	/* RBBM_CLOCK_HYST_RB_CCU0 */
++	{0x0087, 0x04040404},	/* RBBM_CLOCK_HYST_RB_CCU1 */
++	{0x0088, 0x04040404},	/* RBBM_CLOCK_HYST_RB_CCU2 */
++	{0x0089, 0x04040404},	/* RBBM_CLOCK_HYST_RB_CCU3 */
++	{0x0080, 0x07444044},	/* RBBM_CLOCK_HYST_RAC */
++	{0x008c, 0x00000002},	/* RBBM_CLOCK_DELAY_RB_CCU_L1_0 */
++	{0x008d, 0x00000002},	/* RBBM_CLOCK_DELAY_RB_CCU_L1_1 */
++	{0x008e, 0x00000002},	/* RBBM_CLOCK_DELAY_RB_CCU_L1_2 */
++	{0x008f, 0x00000002},	/* RBBM_CLOCK_DELAY_RB_CCU_L1_3 */
++	{0x0081, 0x00010011},	/* RBBM_CLOCK_DELAY_RAC */
++	{0x0063, 0x04222222},	/* RBBM_CLOCK_CNTL_TSE_RAS_RBBM */
++	{0x0060, 0x02222222},	/* RBBM_CLOCK_MODE_GPC */
++	{0x0091, 0x00002222},	/* RBBM_CLOCK_MODE_VFD */
++	{0x0064, 0x00000000},	/* RBBM_CLOCK_HYST_TSE_RAS_RBBM */
++	{0x0062, 0x04104004},	/* RBBM_CLOCK_HYST_GPC */
++	{0x0090, 0x00000000},	/* RBBM_CLOCK_HYST_VFD */
++	{0x0066, 0x00000000},	/* RBBM_CLOCK_DELAY_HLSQ */
++	{0x0065, 0x00004000},	/* RBBM_CLOCK_DELAY_TSE_RAS_RBBM */
++	{0x0061, 0x00000200},	/* RBBM_CLOCK_DELAY_GPC */
++	{0x0092, 0x00002222},	/* RBBM_CLOCK_DELAY_VFD */
++};
++
++static void
++gpu_hwcg(vm_offset_t gpu)
++{
++	int on = 1;
++	(void)PE_parse_boot_argn("sweetgpuhwcg", &on, sizeof(on));
++	if (!on) {
++		printf("SWEET GPU: HWCG off (sweetgpuhwcg=0)\n");
++		return;
++	}
++	for (unsigned i = 0; i < sizeof(a530_hwcg) / sizeof(a530_hwcg[0]); i++) {
++		gw(gpu, a530_hwcg[i].reg, a530_hwcg[i].val);
++	}
++	gw(gpu, 0x0067, 0xaaa8aa00);    /* RBBM_CLOCK_CNTL */
++	gw(gpu, 0x0533, 0x182);         /* RBBM_ISDB_CNT */
++	printf("SWEET GPU: HWCG on (%u registers), RBBM_CLOCK_CNTL %08x\n",
++	    (unsigned)(sizeof(a530_hwcg) / sizeof(a530_hwcg[0])), gr(gpu, 0x0067));
++}
++
+ static bool
+ gfx_clock(uint32_t field)
+ {
+@@ -1727,35 +1850,79 @@ sweet_gpu_get_info(struct sweet_gpu_info *info)
+  */
+ extern bool sweet_rpm_mx_corner(uint32_t corner);
+ 
++/* GFX rail (S2) for a gfx3d rate: the CPR ceilings above, 745 mV (boot) at 300 MHz and below. */
++static uint32_t g_rail_mv = 745;
++static bool g_mx_turbo;
++
++static uint32_t
++gfx_rail_for(int mhz)
++{
++	return mhz >= 600 ? 1015 : mhz >= 400 ? 825 : 745;
++}
++
++/* S2 to mv; read back. Up: before the clock; down: after it. */
+ static bool
+-gfx_raise(int mhz)
++gfx_rail(uint32_t mv)
+ {
+ 	uint8_t sub = 0, v = 0;
+-	uint32_t mv = mhz == 600 ? 1015 : 825;
+ 	if (!sweet_pmic_read(GFX_S2, 0x05, &sub) || (sub != 8 && sub != 9)) {
+ 		return false;
+ 	}
+-	if (mhz == 600 && !sweet_rpm_mx_corner(7)) {
+-		return false;
+-	}
+ 	uint8_t vset = (uint8_t)((mv - (sub == 9 ? 80 : 0)) / 5);
+ 	if (!sweet_pmic_write(GFX_S2, 0x41, vset)) {
+ 		return false;
+ 	}
+ 	delay(4000);                    /* slew up to 270 mV, then settle */
+ 	if (!sweet_pmic_read(GFX_S2, 0x41, &v) || v != vset) {
+-		printf("SWEET GPU: S2 vset %u, want %u: clock stays\n", v, vset);
++		printf("SWEET GPU: S2 vset %u, want %u\n", v, vset);
++		return false;
++	}
++	g_rail_mv = mv;
++	return true;
++}
++
++static bool
++gfx_raise(int mhz)
++{
++	if (mhz == 600 && !g_mx_turbo) {
++		if (!sweet_rpm_mx_corner(7)) {
++			return false;
++		}
++		g_mx_turbo = true;
++	}
++	if (gfx_rail_for(mhz) > g_rail_mv && !gfx_rail(gfx_rail_for(mhz))) {
+ 		return false;
+ 	}
+-	return gfx_clock(mhz == 600 ? 1 : 2);
++	return gfx_clock(mhz >= 600 ? 1 : mhz >= 400 ? 2 : 3);
+ }
+ 
++/*
++ * Clock first, then the rail to that rate's voltage, then VDD_MX back to
++ * nominal (corner 5) once the GPU is at or below 400 MHz. Until 0196 the
++ * governor only changed the divider: a throttled 600 MHz boot kept 1015 mV
++ * and MX super turbo all night.
++ */
++static bool
++gfx_lower(int mhz, uint32_t field)
++{
++	if (!gfx_clock(field)) {
++		return false;
++	}
++	uint32_t mv = gfx_rail_for(mhz);
++	if (mv < g_rail_mv && !gfx_rail(mv)) {
++		printf("SWEET GPU: rail stays at %u mV\n", g_rail_mv);
++	}
++	if (mhz < 600 && g_mx_turbo && sweet_rpm_mx_corner(5)) {
++		g_mx_turbo = false;
++	}
++	return true;
++}
+ 
+ /*
+  * Thermal governor (sweet_thermal.c): gfx3d to 600, 400, 300 or 200 MHz,
+- * never above the rate boot raised it to (g_max_mhz), so the GFX rail
+- * voltage set for that rate covers it. Only the RCG divider changes (a
+- * glitch-free switch, as Linux's devfreq retunes a running GPU).
++ * never above the rate boot raised it to (g_max_mhz). The RCG divider is a
++ * glitch-free switch, as Linux's devfreq retunes a running GPU; the GFX
++ * rail and the MX vote follow the rate (gfx_raise / gfx_lower).
+  * Returns the rate in effect.
+  */
+ int sweet_gpu_set_mhz(int mhz);
+@@ -1777,9 +1944,11 @@ sweet_gpu_set_mhz(int mhz)
+ 		return rate;
+ 	}
+ 	lck_mtx_lock(&sweet_gpu_vm_lock);
+-	bool ok = gfx_clock(field);
++	bool ok = rate > g_cur_mhz ? gfx_raise(rate) : gfx_lower(rate, field);
+ 	lck_mtx_unlock(&sweet_gpu_vm_lock);
+ 	if (ok) {
++		printf("SWEET GPU: %d -> %d MHz, S2 %u mV, MX %s\n", g_cur_mhz, rate, g_rail_mv,
++		    g_mx_turbo ? "super turbo" : "nominal");
+ 		g_cur_mhz = rate;
+ 	}
+ 	return g_cur_mhz;
+@@ -1996,7 +2165,7 @@ cp_test(vm_offset_t gpu, int level)
+ 	printf("SWEET GPU: RBCCU power %s (%08x), SP power %s (%08x)\n", rbccu ? "on" : "TIMEOUT",
+ 	    gr(gpu, R_GPMU_RBCCU_PWR_CLK_STATUS), sp ? "on" : "TIMEOUT", gr(gpu, R_GPMU_SP_PWR_CLK_STATUS));
+ 
+-	/* Subset of a5xx_hw_init (A530 values; HWCG, GPMU firmware, CP_PROTECT left out). */
++	/* Subset of a5xx_hw_init (A530 values; GPMU firmware, CP_PROTECT left out). */
+ 	gw(gpu, R_VBIF_RR_QOS_ARB, 3);
+ 	gw(gpu, R_RBBM_PERFCTR_GPU_BUSY_MASKED, 0xffffffff);
+ 	gw(gpu, R_RBBM_AHB_CNTL0, 1);
+@@ -2013,6 +2182,7 @@ cp_test(vm_offset_t gpu, int level)
+ 	gw(gpu, R_UCHE_MODE_CNTL, 1u << 29);
+ 	gw(gpu, R_CP_CHICKEN_DBG, 0x02000000);
+ 	gw(gpu, R_RBBM_AHB_CNTL1, 0xa6ffffff);
++	gpu_hwcg(gpu);
+ 	gw(gpu, R_RBBM_AHB_CNTL2, 0x3f);
+ 	gw(gpu, R_TPL1_MODE_CNTL, 2u << 7);     /* highest bank bit 15 */
+ 	gw(gpu, R_RB_MODE_CNTL, 2u << 1);
+diff --git a/bsd/dev/sweet_perf.c b/bsd/dev/sweet_perf.c
+index 8ff333e..2205a42 100644
+--- a/bsd/dev/sweet_perf.c
++++ b/bsd/dev/sweet_perf.c
+@@ -621,6 +621,35 @@ clk_measure_mhz(uint32_t sel)
+ extern bool sweet_rpm_clk(uint32_t type, uint32_t id, uint32_t khz);
+ extern bool sweet_rpm_clk_scaling(void);
+ 
++/* The sweetddr rate once the RPM acked it (0: no vote, DDR left to the bootloader). */
++uint32_t sweet_perf_ddr_boot_mhz;
++static uint32_t perf_ddr_cur_mhz;
++
++/*
++ * DDR to mhz (never above the boot vote) for the thermal governor; only
++ * after a sweetddr vote turned RPM clock scaling on. Returns the rate voted.
++ */
++uint32_t sweet_perf_set_ddr(uint32_t mhz);
++
++uint32_t
++sweet_perf_set_ddr(uint32_t mhz)
++{
++	if (!sweet_perf_ddr_boot_mhz) {
++		return 0;
++	}
++	mhz = MIN(mhz, sweet_perf_ddr_boot_mhz);
++	if (mhz == perf_ddr_cur_mhz) {
++		return mhz;
++	}
++	if (sweet_rpm_clk(0x326b6c63u, 0, mhz * 1000u)) {
++		delay(2000);
++		printf("SWEET PERF: DDR %u -> %u MHz (bimc measures %llu)\n", perf_ddr_cur_mhz, mhz,
++		    clk_measure_mhz(0xad) * 2);
++		perf_ddr_cur_mhz = mhz;
++	}
++	return perf_ddr_cur_mhz;
++}
++
+ static void
+ perf_thread(void *arg, wait_result_t result)
+ {
+@@ -641,6 +670,10 @@ perf_thread(void *arg, wait_result_t result)
+ 		delay(10000);
+ 		printf("SWEET PERF: DDR vote %d MHz %s: %llu -> %llu MHz\n", ddr, ok ? "acked" : "FAILED",
+ 		    before, clk_measure_mhz(0xad) * 2);
++		if (ok) {
++			perf_ddr_cur_mhz = (uint32_t)ddr;
++			sweet_perf_ddr_boot_mhz = (uint32_t)ddr;
++		}
+ 	}
+ 	for (int c = 0; c < (int)ml_get_cpu_count(); c++) {
+ 		thread_bind(cpu_to_processor(c));
+diff --git a/bsd/dev/sweet_thermal.c b/bsd/dev/sweet_thermal.c
+index 8281816..ee81bb7 100644
+--- a/bsd/dev/sweet_thermal.c
++++ b/bsd/dev/sweet_thermal.c
+@@ -16,7 +16,10 @@
+  *   T >= up   (85.0 C), 2 s since a change  one level down in clock
+  *   T <  down (78.0 C), 5 s since a change  one level back up
+  * and above 95 C caps charging at 500 mA (SweetBattery), released below
+- * 85 C. No level is faster than what the cluster ran at when the governor
++ * 85 C. The GPU (with its rail and VDD_MX) and the DDR vote follow the
++ * level and drop to 300 / 412 MHz while the display sleeps (0196: the 0195
++ * daily image idled at 1804 MHz DDR, 600 MHz GPU at 1015 mV, MX super
++ * turbo and no GPU clock gating, and reached the TSENS reset overnight). No level is faster than what the cluster ran at when the governor
+  * started (turbo/boost included).
+  *
+  * The samples (instant, ~4 s average, peak hold decaying 2 C/s) are also
+@@ -41,6 +44,8 @@ extern volatile int sweet_perf_clocks_ready;
+ extern uint32_t sweet_perf_get_mhz(int cluster);
+ extern bool sweet_perf_set_mhz(int cluster, uint32_t mhz);
+ extern int sweet_gpu_set_mhz(int mhz);
++extern uint32_t sweet_perf_set_ddr(uint32_t mhz);      /* sweet_perf.c: RPM DDR vote */
++extern volatile int sweet_display_on;                   /* SweetFramebuffer.cpp */
+ extern bool sweet_perf_set_volt(bool high);  /* sweet_perf.c: APC rail 940 (true) / 905 mV */
+ #define NOM_PERF 1363u                  /* the highest clocks 905 mV carries */
+ #define NOM_PWR  1228u     /* sweet_gpu.c: lowers within the boot rate, returns the rate */
+@@ -266,13 +271,20 @@ therm_thread(void *arg, wait_result_t result)
+ 				if (!above) {
+ 					(void)sweet_perf_set_volt(false);
+ 				}
+-				/* GPU: boot rate at levels 0-1, at most 400 MHz at 2-3, 300 from 4 on. */
+-				int gpu = sweet_gpu_set_mhz(want <= 1 ? 600 : want <= 3 ? 400 : 300);
+-				printf("SWEET THERMAL: %d.%d C (tsens%d.%d) level %d -> %d: pwr %u perf %u gpu %d MHz%s\n",
+-				    T_FMT(t), S_FMT(which), level, want, pwr, perf, gpu, ok0 && ok1 ? "" : " (PLL FAILED: cluster on aux clock)");
++				printf("SWEET THERMAL: %d.%d C (tsens%d.%d) level %d -> %d: pwr %u perf %u MHz%s\n",
++				    T_FMT(t), S_FMT(which), level, want, pwr, perf, ok0 && ok1 ? "" : " (PLL FAILED: cluster on aux clock)");
+ 				level = want;
+ 				since = 0;
+ 			}
++			/*
++			 * GPU and DDR by level: the boot rates at levels 0-1, at most
++			 * 400 / 1017 MHz at 2-3, 300 / 681 from 4 on; with the display
++			 * asleep 300 / 412 at any level. Both setters return at once
++			 * when nothing changes and never go above the boot rate.
++			 */
++			bool disp = sweet_display_on != 0;
++			(void)sweet_gpu_set_mhz(!disp ? 300 : level <= 1 ? 600 : level <= 3 ? 400 : 300);
++			(void)sweet_perf_set_ddr(!disp ? 412 : level <= 1 ? 1804 : level <= 3 ? 1017 : 681);
+ 			uint32_t cap = sweet_thermal_charge_cap_ma;
+ 			if (!cap && t >= 950) {
+ 				sweet_thermal_charge_cap_ma = 500;
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 00cc29b..4890f8f 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -814,6 +814,9 @@ AppleCLCD::presentPending(void)
+ 	sweet_fb_stat_presents++;
+ }
+ 
++/* 0 while the display sleeps: the thermal governor (sweet_thermal.c) then lowers the GPU and DDR. */
++extern "C" { volatile int sweet_display_on = 1; }
++
+ /* Display sleep/wake (lock button): black panel, frames held back meanwhile. */
+ void
+ AppleCLCD::setPower(bool on)
+@@ -824,6 +827,7 @@ AppleCLCD::setPower(bool on)
+ 		return;
+ 	}
+ 	fBlanked = !on;
++	sweet_display_on = on;
+ 	sweet_fbcon_blank(!on);
+ 	if (on && fDirty) {
+ 		presentPending();

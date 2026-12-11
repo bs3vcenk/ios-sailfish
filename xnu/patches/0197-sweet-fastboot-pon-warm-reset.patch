@@ -1,0 +1,53 @@
+diff --git a/bsd/dev/sweet_perf.c b/bsd/dev/sweet_perf.c
+index 2205a42..aa11fcc 100644
+--- a/bsd/dev/sweet_perf.c
++++ b/bsd/dev/sweet_perf.c
+@@ -56,6 +56,7 @@ extern void sweet_thermal_init(void);
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ extern bool sweet_pmic_read(uint16_t ppid, uint8_t addr, uint8_t *out);
++extern bool sweet_pmic_write(uint16_t ppid, uint8_t addr, uint8_t val);
+ 
+ static int perf_sleep_chan;
+ 
+@@ -721,16 +722,38 @@ perf_thread(void *arg, wait_result_t result)
+ 
+ /*
+  * Boot-arg sweetfastboot=SECS: SECS after boot, reboot into the bootloader's
+- * fastboot as Linux msm-poweroff does on MSM8996: IMEM restart_reason
+- * (0x066bf65c) = 0x77665500, then PS_HOLD (0x004ab000) = 0. So tests end
++ * fastboot as Linux msm-poweroff does on MSM8996: both PMICs' PS_HOLD reset
++ * type to warm reset, IMEM restart_reason (0x066bf65c) = 0x77665500, then
++ * PS_HOLD (0x004ab000) = 0. So tests end
+  * without the user pressing Power+VolDown. The extra 11 s let the UFS log
+  * ring flush (every 10 s) first.
+  */
++/*
++ * PS_HOLD low = warm reset on this PON (Linux qpnp_pon_reset_config: PS_HOLD_RST_CTL2
++ * 0x5b enable bit 7 off, wait > 3 sleep clocks, PS_HOLD_RST_CTL 0x5a type 1 =
++ * WARM_RESET, enable on). Without it the PMIC kept its default (shutdown): the
++ * phone powered off into the charging screen instead of fastboot.
++ */
++static void
++pon_warm_reset(uint16_t ppid)
++{
++	uint8_t ctl = 0xff, ctl2 = 0xff;
++	bool ok = sweet_pmic_write(ppid, 0x5b, 0x00);
++	delay(500);
++	ok = ok && sweet_pmic_write(ppid, 0x5a, 0x01);
++	ok = ok && sweet_pmic_write(ppid, 0x5b, 0x80);
++	delay(500);
++	(void)(sweet_pmic_read(ppid, 0x5a, &ctl) && sweet_pmic_read(ppid, 0x5b, &ctl2));
++	printf("SWEET FASTBOOT: PON %#x PS_HOLD reset %s: ctl %#x ctl2 %#x\n", ppid, ok ? "warm" : "write FAILED", ctl, ctl2);
++}
++
+ static void
+ fastboot_thread(void *arg, wait_result_t result)
+ {
+ 	(void)result;
+ 	perf_wait((unsigned)(uintptr_t)arg);
++	pon_warm_reset(0x008);  /* PM8994 (SID 0) */
++	pon_warm_reset(0x208);  /* PMI8994 (SID 2, qcom,secondary-pon-reset) */
+ 	printf("SWEET FASTBOOT: rebooting to fastboot in 11 s\n");
+ 	perf_wait(11);
+ 	vm_offset_t imem = ml_io_map(0x066bf000, 0x1000);
