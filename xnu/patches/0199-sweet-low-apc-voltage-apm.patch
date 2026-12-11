@@ -1,0 +1,477 @@
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+index 795deb5..caf948a 100644
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -1852,7 +1852,7 @@ extern bool sweet_rpm_mx_corner(uint32_t corner);
+ 
+ /* GFX rail (S2) for a gfx3d rate: the CPR ceilings above, 745 mV (boot) at 300 MHz and below. */
+ static uint32_t g_rail_mv = 745;
+-static bool g_mx_turbo;
++static bool g_mx_turbo, g_mx_nominal;    /* this code's VDD_MX vote: super turbo (7) / nominal (5) */
+ 
+ static uint32_t
+ gfx_rail_for(int mhz)
+@@ -1919,10 +1919,29 @@ gfx_lower(int mhz, uint32_t field)
+ 	}
+ 	if (mhz < 600 && g_mx_turbo && sweet_rpm_mx_corner(5)) {
+ 		g_mx_turbo = false;
++		g_mx_nominal = true;
+ 	}
+ 	return true;
+ }
+ 
++/*
++ * sweet_perf.c, before the APCC arrays move to VDD_MX (APM): VDD_MX at least
++ * nominal. The GPU's super turbo vote counts; otherwise vote corner 5 once.
++ */
++bool sweet_mx_floor_nominal(void);
++
++bool
++sweet_mx_floor_nominal(void)
++{
++	lck_mtx_lock(&sweet_gpu_vm_lock);
++	if (!g_mx_turbo && !g_mx_nominal && sweet_rpm_mx_corner(5)) {
++		g_mx_nominal = true;
++	}
++	bool ok = g_mx_turbo || g_mx_nominal;
++	lck_mtx_unlock(&sweet_gpu_vm_lock);
++	return ok;
++}
++
+ /*
+  * Thermal governor (sweet_thermal.c): gfx3d to 600, 400, 300 or 200 MHz,
+  * never above the rate boot raised it to (g_max_mhz). The RCG divider is a
+diff --git a/bsd/dev/sweet_perf.c b/bsd/dev/sweet_perf.c
+index aa11fcc..6f7a8fc 100644
+--- a/bsd/dev/sweet_perf.c
++++ b/bsd/dev/sweet_perf.c
+@@ -116,16 +116,10 @@ static const struct clk_pll clk_cbf = {"CBF", 0x08, 0x10, 0x18, 0x20, 0x24, 0x30
+  * wait for lock, then switch mux [1:0] at muxbase+muxoff from `from` to 1
+  * (the PLL's full-rate output).
+  */
+-static void
+-clk_pll_start(const struct clk_pll *p, vm_offset_t b, vm_offset_t muxbase, uint32_t muxoff,
+-    uint32_t from, uint32_t mhz)
++/* Program and lock the PLL (its consumer must run from another source); false if it did not lock. */
++static bool
++clk_pll_prog(const struct clk_pll *p, vm_offset_t b, uint32_t l, unsigned *us)
+ {
+-	uint32_t l = (mhz * 10 + 96) / 192;    /* nearest 19.2 MHz step */
+-	uint32_t mux = clk_rd(muxbase, muxoff);
+-	if ((mux & 3u) != from) {
+-		printf("SWEET CLK: %s mux=%#x is not on source %u, left alone\n", p->name, mux, from);
+-		return;
+-	}
+ 	clk_wr(b, CLK_PLL_MODE, 0);
+ 	uint32_t user = clk_rd(b, p->user);
+ 	user &= ~((3u << 8) | (1u << 12) | (1u << 24));
+@@ -143,14 +137,34 @@ clk_pll_start(const struct clk_pll *p, vm_offset_t b, vm_offset_t muxbase, uint3
+ 	for (i = 0; i < 1000 && !(clk_rd(b, CLK_PLL_MODE) & (1u << 31)); i++) {
+ 		delay(1);
+ 	}
+-	if (!(clk_rd(b, CLK_PLL_MODE) & (1u << 31))) {
++	*us = i + 50;
++	return (clk_rd(b, CLK_PLL_MODE) & (1u << 31)) != 0;
++}
++
++static uint32_t perf_cbf_mux_cfg;       /* CBF mux value last written, select bits cleared */
++
++static void
++clk_pll_start(const struct clk_pll *p, vm_offset_t b, vm_offset_t muxbase, uint32_t muxoff,
++    uint32_t from, uint32_t mhz)
++{
++	uint32_t l = (mhz * 10 + 96) / 192;    /* nearest 19.2 MHz step */
++	uint32_t mux = clk_rd(muxbase, muxoff);
++	if ((mux & 3u) != from) {
++		printf("SWEET CLK: %s mux=%#x is not on source %u, left alone\n", p->name, mux, from);
++		return;
++	}
++	unsigned us = 0;
++	if (!clk_pll_prog(p, b, l, &us)) {
+ 		printf("SWEET CLK: %s PLL did not lock (mode=%#x), mux unchanged\n", p->name, clk_rd(b, 0));
+ 		return;
+ 	}
+ 	clk_wr(muxbase, muxoff, (mux & ~3u) | 1u);     /* glitch-free switch */
++	if (p == &clk_cbf) {
++		perf_cbf_mux_cfg = mux & ~3u;
++	}
+ 	delay(5);
+ 	printf("SWEET CLK: %s PLL locked after %u us, L=%u (%u.%u MHz), mux %#x -> %#x\n",
+-	    p->name, i + 50, l, l * 192 / 10, l * 192 % 10, mux, clk_rd(muxbase, muxoff));
++	    p->name, us, l, l * 192 / 10, l * 192 % 10, mux, clk_rd(muxbase, muxoff));
+ }
+ 
+ /*
+@@ -192,6 +206,14 @@ saw_set_vset(uint32_t expect, uint32_t vset)
+ 
+ /* S11 905 -> 940 mV and the mem-acc selects to their high-voltage value; false if not confirmed. */
+ static bool perf_s11_high;      /* S11 at 940 mV (boost/turbo) */
++uint32_t sweet_perf_cbf_boot_mhz;      /* CBF rate perf_clocks set (0: left on GPLL0) */
++static uint8_t perf_s11_vset_last = 165;       /* S11_VSET_NOM until a change is confirmed */
++static inline void
++perf_s11_vset_note(uint8_t v)
++{
++	perf_s11_vset_last = v;
++}
++static uint64_t perf_ns(uint64_t abs);
+ static bool perf_cbf_high;      /* CBF above its nominal 1190 MHz (turbo): S11 must stay at 940 mV */
+ 
+ static bool
+@@ -213,6 +235,7 @@ perf_volt_up(void)
+ 	}
+ 	printf("SWEET CLK: S11 vset=%u (940 mV)\n", vset);
+ 	perf_s11_high = true;
++	perf_s11_vset_note(S11_VSET_TURBO);
+ 	vm_offset_t macc = ml_io_map(MEMACC_PA, 0x1000);
+ 	if (macc) {
+ 		uint32_t a = clk_rd(macc, 0xc0);
+@@ -278,6 +301,11 @@ perf_clocks(void)
+ 	}
+ 	printf("SWEET CLK: S11 %s type=%#x subtype=%#x range=%#x vset=%#x (%u) mode=%#x en=%#x\n",
+ 	    ok ? "ok" : "READ FAILED", r[0], r[1], r[2], r[3], r[3], r[4], r[5]);
++	vm_offset_t apmb = ml_io_map(MEMACC_PA, 0x1000);
++	if (apmb) {
++		printf("SWEET CLK: APM mode %#x sts %#x, mem-acc %#x\n", clk_rd(apmb, 0x98), clk_rd(apmb, 0xa8),
++		    clk_rd(apmb, 0xc0));
++	}
+ 	int on = 1, turbo = 0;
+ 	uint32_t mhz = 1363, cbfmhz = 1190, boost = 0, boostpwr = 0;
+ 	(void)PE_parse_boot_argn("sweetclk", &on, sizeof(on));
+@@ -324,6 +352,9 @@ perf_clocks(void)
+ 	clk_dump("perfcl", apc1);
+ 	if (cbfmhz >= 300 && cbfmax != 0) {
+ 		clk_pll_start(&clk_cbf, cbfpll, cbf, 0x18, 3, MIN(cbfmhz, cbfmax));
++		if ((clk_rd(cbf, 0x18) & 3u) == 1u) {
++			sweet_perf_cbf_boot_mhz = (MIN(cbfmhz, cbfmax) * 10 + 96) / 192 * 192 / 10;
++		}
+ 		printf("SWEET CLK: cbf mux=%#x pll mode=%#x l=%u user=%#x\n",
+ 		    clk_rd(cbf, 0x18), clk_rd(cbfpll, 0), clk_rd(cbfpll, 8), clk_rd(cbfpll, 0x18));
+ 	}
+@@ -374,6 +405,7 @@ sweet_perf_set_volt(bool high)
+ 	}
+ 	if (set && vset == S11_VSET_NOM) {
+ 		perf_s11_high = false;
++		perf_s11_vset_note(S11_VSET_NOM);
+ 		printf("SWEET CLK: S11 back to vset=%u (905 mV)\n", vset);
+ 	} else {
+ 		printf("SWEET CLK: S11 not lowered (vset=%u), stays at 940 mV\n", vset);
+@@ -428,6 +460,184 @@ sweet_perf_set_mhz(int cluster, uint32_t mhz)
+ 	return (clk_rd(b, CLK_MUX) & 3u) == 1u;
+ }
+ 
++/*
++ * Low APC voltage for the slow governor levels (0199). The CPR ceilings of
++ * msm8996pro (DT cpr3-hmss qcom,cpr-voltage-ceiling, the most Linux ever
++ * runs them at) are 745 mV up to pwr 902.4, perf 979.2 and CBF 691.2 MHz
++ * and 905 mV above. Below the APM threshold (qcom,apm-threshold-voltage
++ * 850 mV) the APCC memory arrays must run from VDD_MX: Linux msm-apm.c
++ * msm8996pro_apm_switch_to_mx/_apcc writes APCC_APM_MODE (0x099e0098)
++ * 0x00 / 0x10 and waits for APCC_APM_CTL_STS (+0xa8) [3:0] = 0 / 3, with
++ * the rail at or above the threshold during the switch. mem-acc needs no
++ * change: its threshold (qcom,mem-acc-supply-threshold-voltage) is 700 mV.
++ * Down: clocks first (sweet_thermal.c), then 850 mV, APM to MX, then the
++ * low voltage. Up: 850 mV, APM to APCC, 905 mV, then clocks.
++ * Boot-args: sweetlowv=0 off; sweetlowv_mv=MV (default 790, 760-850).
++ */
++#define APM_MODE        0x98u
++#define APM_STS         0xa8u
++#define S11_VSET(mv)    ((uint8_t)(((mv) - 80u) / 5u))
++#define APM_MV          850u
++
++#define perf_s11_vset perf_s11_vset_last
++static bool perf_low;                           /* S11 below 905 mV, arrays on MX */
++
++extern bool sweet_mx_floor_nominal(void);       /* sweet_gpu.c */
++
++uint32_t sweet_perf_low_mv(void);
++bool sweet_perf_set_low(bool low);
++bool sweet_perf_set_cbf(uint32_t mhz);
++
++uint32_t
++sweet_perf_low_mv(void)
++{
++	static int mv = -1;
++	if (mv < 0) {
++		int on = 1;
++		mv = 790;
++		(void)PE_parse_boot_argn("sweetlowv", &on, sizeof(on));
++		(void)PE_parse_boot_argn("sweetlowv_mv", &mv, sizeof(mv));
++		if (!on || mv < 760 || mv > 850) {
++			mv = 0;
++		}
++	}
++	return (uint32_t)mv;
++}
++
++/* S11 to vset through the SAW from the last confirmed level; PMIC read back. */
++static bool
++s11_set(uint8_t vset)
++{
++	if (vset == perf_s11_vset) {
++		return true;
++	}
++	uint8_t v = 0;
++	bool set = saw_set_vset(perf_s11_vset, vset);
++	for (int i = 0; set && i < 10 && v != vset; i++) {
++		if (i) {
++			delay(100);
++		}
++		v = 0;
++		(void)sweet_pmic_read(PMIC_S11, 0x41, &v);
++	}
++	if (!set || v != vset) {
++		printf("SWEET CLK: S11 %u -> %u not confirmed (read %u)\n", perf_s11_vset, vset, v);
++		return false;
++	}
++	perf_s11_vset = vset;
++	return true;
++}
++
++static bool
++apm_switch(bool to_mx)
++{
++	static vm_offset_t apm;
++	if (!apm) {
++		apm = ml_io_map(MEMACC_PA, 0x1000);
++	}
++	if (!apm) {
++		return false;
++	}
++	uint32_t want = to_mx ? 0u : 3u, sts = 0;
++	boolean_t istate = ml_set_interrupts_enabled(FALSE);
++	clk_wr(apm, APM_MODE, to_mx ? 0x00u : 0x10u);
++	__asm__ volatile ("dsb sy" ::: "memory");
++	int us;
++	for (us = 0; us < 100 && ((sts = clk_rd(apm, APM_STS)) & 0xfu) != want; us++) {
++		delay(1);
++	}
++	ml_set_interrupts_enabled(istate);
++	if ((sts & 0xfu) != want) {
++		printf("SWEET CLK: APM to %s TIMED OUT (sts %#x)\n", to_mx ? "MX" : "APCC", sts);
++		return false;
++	}
++	return true;
++}
++
++/*
++ * true: from 905 mV to sweet_perf_low_mv() (the caller has the clusters at
++ * or below 902/979 MHz and the CBF at or below 691 MHz); false: back to
++ * 905 mV. Returns whether the rail is low afterwards.
++ */
++bool
++sweet_perf_set_low(bool low)
++{
++	uint32_t mv = sweet_perf_low_mv();
++	if (low == perf_low || mv == 0) {
++		return perf_low;
++	}
++	uint64_t t0 = mach_absolute_time();
++	if (low) {
++		if (perf_s11_high || perf_s11_vset != S11_VSET_NOM || !sweet_mx_floor_nominal()) {
++			return false;
++		}
++		if (!s11_set(S11_VSET(APM_MV))) {
++			(void)s11_set(S11_VSET_NOM);
++			return false;
++		}
++		if (!apm_switch(true)) {
++			(void)s11_set(S11_VSET_NOM);
++			return false;
++		}
++		perf_low = true;
++		if (!s11_set(S11_VSET(mv))) {
++			printf("SWEET CLK: S11 stays at %u mV (arrays on MX)\n", APM_MV);
++		}
++	} else {
++		if (!s11_set(S11_VSET(APM_MV))) {
++			return true;    /* still low: the caller keeps the clocks down */
++		}
++		if (!apm_switch(false)) {
++			return true;
++		}
++		perf_low = false;
++		if (!s11_set(S11_VSET_NOM)) {
++			printf("SWEET CLK: S11 stays at %u mV after APM back to APCC\n", APM_MV);
++			perf_low = true;        /* treat as low: clocks must stay in the low band */
++		}
++	}
++	printf("SWEET CLK: APC rail %u mV, arrays on %s (%llu us)\n", 80u + 5u * perf_s11_vset,
++	    perf_low ? "MX" : "APCC", perf_ns(mach_absolute_time() - t0) / 1000);
++	return perf_low;
++}
++
++/* CBF from its PLL at mhz: the mux to GPLL0 (select 3) while the PLL is reprogrammed. */
++bool
++sweet_perf_set_cbf(uint32_t mhz)
++{
++	static vm_offset_t cbf, cbfpll;
++	static uint32_t cur;
++	if (!cbf) {
++		cbf = ml_io_map(CLK_CBF_PA, 0x1000);
++		cbfpll = ml_io_map(CLK_CBF_PLL_PA, 0x1000);
++	}
++	if (!cbf || !cbfpll || perf_cbf_mux_cfg == 0 || mhz < 300 || mhz > 1190) {
++		return false;
++	}
++	if (cur == 0) {
++		cur = sweet_perf_cbf_boot_mhz;
++	}
++	if (mhz == cur) {
++		return true;
++	}
++	if ((clk_rd(cbf, 0x18) & 3u) != 1u) {
++		return false;
++	}
++	clk_wr(cbf, 0x18, perf_cbf_mux_cfg | 3u);       /* GPLL0 */
++	delay(5);
++	unsigned us = 0;
++	uint32_t l = (mhz * 10 + 96) / 192;
++	if (!clk_pll_prog(&clk_cbf, cbfpll, l, &us)) {
++		printf("SWEET CLK: CBF PLL did not lock at %u MHz: CBF stays on GPLL0\n", mhz);
++		cur = 300;
++		return false;
++	}
++	clk_wr(cbf, 0x18, perf_cbf_mux_cfg | 1u);
++	delay(5);
++	cur = mhz;
++	return true;
++}
++
+ static uint64_t
+ perf_ns(uint64_t abs)
+ {
+diff --git a/bsd/dev/sweet_thermal.c b/bsd/dev/sweet_thermal.c
+index ee81bb7..ba6eeb7 100644
+--- a/bsd/dev/sweet_thermal.c
++++ b/bsd/dev/sweet_thermal.c
+@@ -46,6 +46,10 @@ extern bool sweet_perf_set_mhz(int cluster, uint32_t mhz);
+ extern int sweet_gpu_set_mhz(int mhz);
+ extern uint32_t sweet_perf_set_ddr(uint32_t mhz);      /* sweet_perf.c: RPM DDR vote */
+ extern volatile int sweet_display_on;                   /* SweetFramebuffer.cpp */
++extern uint32_t sweet_perf_low_mv(void);                /* sweet_perf.c: 0 = low APC voltage off */
++extern bool sweet_perf_set_low(bool low);
++extern bool sweet_perf_set_cbf(uint32_t mhz);
++extern uint32_t sweet_perf_cbf_boot_mhz;
+ extern bool sweet_perf_set_volt(bool high);  /* sweet_perf.c: APC rail 940 (true) / 905 mV */
+ #define NOM_PERF 1363u                  /* the highest clocks 905 mV carries */
+ #define NOM_PWR  1228u     /* sweet_gpu.c: lowers within the boot rate, returns the rate */
+@@ -109,6 +113,59 @@ therm_levels(uint32_t top_pwr, uint32_t top_perf)
+ 	}
+ }
+ 
++/*
++ * Clusters (and CBF, APC rail) to level `to` (0199). The low-voltage band
++ * (sweet_perf_set_low) holds pwr <= 902, perf <= 979 and CBF <= 691 MHz:
++ * into it the clocks go down first, out of it the rail comes up first.
++ */
++#define T_FMT(t)        (t) / 10, ((t) % 10 + 10) % 10
++#define S_FMT(i)        (i) >= 13 ? 1 : 0, (i) >= 13 ? (i) - 13 : (i)
++#define LOWV_PWR        902u
++#define LOWV_PERF       979u
++#define LOWV_CBF        691u
++static bool therm_low;
++
++static void
++therm_apply(int from, int to, int t, int which)
++{
++	uint32_t pwr = lvl_pwr[to], perf = lvl_perf[to];
++	bool band = sweet_perf_low_mv() != 0 && pwr <= LOWV_PWR && perf <= LOWV_PERF;
++	bool ok0 = true, ok1 = true;
++	if (therm_low && !band) {
++		therm_low = sweet_perf_set_low(false);
++		if (therm_low) {
++			printf("SWEET THERMAL: rail did not come up: level %d -> %d skipped\n", from, to);
++			return;
++		}
++		if (sweet_perf_cbf_boot_mhz) {
++			(void)sweet_perf_set_cbf(sweet_perf_cbf_boot_mhz);
++		}
++	}
++	if (band) {
++		ok0 = sweet_perf_set_mhz(0, pwr);
++		ok1 = sweet_perf_set_mhz(1, perf);
++		bool cbf = sweet_perf_cbf_boot_mhz == 0 || sweet_perf_set_cbf(LOWV_CBF);
++		if (!therm_low && cbf) {
++			therm_low = sweet_perf_set_low(true);
++		}
++	} else {
++		/* Above the nominal clocks the rail must be at 940 mV first; below them it goes back to 905 after. */
++		bool above = perf > NOM_PERF || pwr > NOM_PWR;
++		if (above && !sweet_perf_set_volt(true)) {
++			perf = MIN(perf, NOM_PERF);
++			pwr = MIN(pwr, NOM_PWR);
++		}
++		ok0 = sweet_perf_set_mhz(0, pwr);
++		ok1 = sweet_perf_set_mhz(1, perf);
++		if (!above) {
++			(void)sweet_perf_set_volt(false);
++		}
++	}
++	printf("SWEET THERMAL: %d.%d C (tsens%d.%d) level %d -> %d: pwr %u perf %u MHz%s%s\n",
++	    T_FMT(t), S_FMT(which), from, to, pwr, perf, therm_low ? ", low rail" : "",
++	    ok0 && ok1 ? "" : " (PLL FAILED: cluster on aux clock)");
++}
++
+ static void
+ therm_wait_ms(unsigned ms)
+ {
+@@ -214,8 +271,6 @@ ts_hottest(int *which)
+ 	return r;
+ }
+ 
+-#define T_FMT(t)        (t) / 10, ((t) % 10 + 10) % 10
+-#define S_FMT(i)        (i) >= 13 ? 1 : 0, (i) >= 13 ? (i) - 13 : (i)
+ 
+ static void
+ therm_thread(void *arg, wait_result_t result)
+@@ -230,8 +285,9 @@ therm_thread(void *arg, wait_result_t result)
+ 
+ 	/* Sample right away (thermalmonitord may ask early); act once the boot clocks are set. */
+ 	uint32_t top[2] = {0, 0};
+-	int level = 0, since = 0, tick = 0, wait = 0;
++	int level = 0, since = 0, tick = 0, wait = 0, applied = 0, idlelow = 1;
+ 	bool active = false;
++	(void)PE_parse_boot_argn("sweetidlelow", &idlelow, sizeof(idlelow));
+ 	for (;;) {
+ 		ts_sample();
+ 		if (!active && sweet_perf_clocks_ready && on) {
+@@ -260,22 +316,15 @@ therm_thread(void *arg, wait_result_t result)
+ 				want = level - 1;
+ 			}
+ 			if (want != level) {
+-				uint32_t pwr = lvl_pwr[want], perf = lvl_perf[want];
+-				/* Above the nominal clocks the rail must be at 940 mV first; below them it goes back to 905 after. */
+-				bool above = perf > NOM_PERF || pwr > NOM_PWR;
+-				if (above && !sweet_perf_set_volt(true)) {
+-					perf = MIN(perf, NOM_PERF);
+-					pwr = MIN(pwr, NOM_PWR);
+-				}
+-				bool ok0 = sweet_perf_set_mhz(0, pwr), ok1 = sweet_perf_set_mhz(1, perf);
+-				if (!above) {
+-					(void)sweet_perf_set_volt(false);
+-				}
+-				printf("SWEET THERMAL: %d.%d C (tsens%d.%d) level %d -> %d: pwr %u perf %u MHz%s\n",
+-				    T_FMT(t), S_FMT(which), level, want, pwr, perf, ok0 && ok1 ? "" : " (PLL FAILED: cluster on aux clock)");
+ 				level = want;
+ 				since = 0;
+ 			}
++			/* Display asleep: the lowest level (sweetidlelow=0 keeps the thermal level). */
++			int eff = sweet_display_on || !idlelow ? level : levels - 1;
++			if (eff != applied) {
++				therm_apply(applied, eff, t, which);
++				applied = eff;
++			}
+ 			/*
+ 			 * GPU and DDR by level: the boot rates at levels 0-1, at most
+ 			 * 400 / 1017 MHz at 2-3, 300 / 681 from 4 on; with the display
+@@ -296,8 +345,8 @@ therm_thread(void *arg, wait_result_t result)
+ 		}
+ 		if (++tick % 20 == 0 && t != TS_INVALID) {
+ 			int cpu = sweet_thermal_temp(TS_CPU_MASK, 0), gpu = sweet_thermal_temp((1u << 19) | (1u << 20), 0);
+-			printf("SWEET THERMAL: hottest %d.%d C (tsens%d.%d), cpu %d.%d gpu %d.%d, level %d, charge cap %u mA, hid reads %u\n",
+-			    T_FMT(t), S_FMT(which), T_FMT(cpu), T_FMT(gpu), level, sweet_thermal_charge_cap_ma,
++			printf("SWEET THERMAL: hottest %d.%d C (tsens%d.%d), cpu %d.%d gpu %d.%d, level %d (applied %d%s), charge cap %u mA, hid reads %u\n",
++			    T_FMT(t), S_FMT(which), T_FMT(cpu), T_FMT(gpu), level, applied, therm_low ? ", low rail" : "", sweet_thermal_charge_cap_ma,
+ 			    sweet_thermal_hid_reads);
+ 		}
+ 		therm_wait_ms(500);
