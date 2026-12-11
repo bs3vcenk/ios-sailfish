@@ -1,0 +1,88 @@
+diff --git a/bsd/dev/sailfish_wlan.c b/bsd/dev/sailfish_wlan.c
+index e4ea952..5fa05a7 100644
+--- a/bsd/dev/sailfish_wlan.c
++++ b/bsd/dev/sailfish_wlan.c
+@@ -1468,6 +1468,52 @@ extern void sailfish_wlan_iokit_event(uint32_t code, const void *data, uint32_t
+ #define A80211_EV_ASSOC_DONE    9
+ #define A80211_EV_SCAN_DONE     10
+ 
++/*
++ * DHCP trace (diagnostic): every DHCP message to or from the stack, as
++ * type, xid, client/your/requested address and server id. Ethernet frame
++ * in e (len bytes, at least the headers).
++ */
++static uint32_t wl_dhcp_logged;
++
++static void
++wl_dhcp_trace(const char *dir, const uint8_t *e, uint32_t len)
++{
++	static const char *const names[] = {"?", "DISCOVER", "OFFER", "REQUEST", "DECLINE", "ACK", "NAK", "RELEASE", "INFORM"};
++	if (len < 14 + 20 + 8 + 240 || e[12] != 0x08 || e[13] != 0x00 || e[14 + 9] != 17 || wl_dhcp_logged >= 80) {
++		return;
++	}
++	uint32_t ihl = (e[14] & 0xfu) * 4, u = 14 + ihl;
++	uint16_t sp = (uint16_t)(e[u] << 8 | e[u + 1]), dp = (uint16_t)(e[u + 2] << 8 | e[u + 3]);
++	if (!((sp == 67 && dp == 68) || (sp == 68 && dp == 67)) || u + 8 + 240 > len) {
++		return;
++	}
++	const uint8_t *b = e + u + 8;
++	uint32_t blen = len - u - 8, type = 0;
++	uint8_t req[4] = {0}, srv[4] = {0};
++	for (uint32_t o = 240; o + 2 <= blen && b[o] != 255;) {
++		if (b[o] == 0) {
++			o++;
++			continue;
++		}
++		uint32_t l = b[o + 1];
++		if (o + 2 + l > blen) {
++			break;
++		}
++		if (b[o] == 53 && l == 1) {
++			type = b[o + 2];
++		} else if (b[o] == 50 && l == 4) {
++			memcpy(req, b + o + 2, 4);
++		} else if (b[o] == 54 && l == 4) {
++			memcpy(srv, b + o + 2, 4);
++		}
++		o += 2 + l;
++	}
++	wl_dhcp_logged++;
++	printf("SAILFISH WLAN: DHCP %s %s xid %02x%02x%02x%02x ciaddr %u.%u.%u.%u yiaddr %u.%u.%u.%u requested %u.%u.%u.%u server %u.%u.%u.%u\n",
++	    dir, type < 9 ? names[type] : "?", b[4], b[5], b[6], b[7], b[12], b[13], b[14], b[15], b[16], b[17], b[18], b[19],
++	    req[0], req[1], req[2], req[3], srv[0], srv[1], srv[2], srv[3]);
++}
++
+ /* Native-wifi data frame (header, LLC/SNAP at o) -> Ethernet frame to the interface. */
+ static void
+ wl_if_input(const volatile uint8_t *p, uint32_t len, uint32_t o)
+@@ -1490,6 +1536,7 @@ wl_if_input(const volatile uint8_t *p, uint32_t len, uint32_t o)
+ 	memcpy(e + ETHER_HDR_LEN, (const void *)(p + o + 8), n);
+ 	mbuf_setlen(m, ETHER_HDR_LEN + n);
+ 	mbuf_pkthdr_setlen(m, ETHER_HDR_LEN + n);
++	wl_dhcp_trace("in ", e, ETHER_HDR_LEN + n);
+ 	sailfish_wlan_iokit_input(m);
+ }
+ 
+@@ -2762,7 +2809,7 @@ wl_rekey(void)
+  * Frames from the stack (SailfishWLAN::outputPacket): only queued here,
+  * the Wi-Fi thread converts and sends them (wl_run).
+  */
+-#define WL_IFQ 64u
++#define WL_IFQ 256u     /* 64 overflowed under TCP bursts (0186: 85-107 drops per session) */
+ static lck_mtx_t *wl_ifq_lock;
+ static mbuf_t wl_ifq[WL_IFQ];
+ static uint32_t wl_ifq_head, wl_ifq_count;
+@@ -2775,6 +2822,13 @@ void
+ sailfish_wlan_output(mbuf_t m)
+ {
+ 	uint32_t call = ++wl_out_calls;
++	{
++		uint8_t d[14 + 60 + 8 + 548];  /* on the stack: outputPacket runs on several threads */
++		size_t dl = MIN(mbuf_pkthdr_len(m), sizeof(d));
++		if (dl >= 14 + 20 + 8 + 240 && mbuf_copydata(m, 0, dl, d) == 0) {
++			wl_dhcp_trace("out", d, (uint32_t)dl);
++		}
++	}
+ 	if (call <= 12) {                               /* the first frames iOS sends: what, where, when */
+ 		uint8_t h[14] = { 0 };
+ 		size_t len = mbuf_pkthdr_len(m);
