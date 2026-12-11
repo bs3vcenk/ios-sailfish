@@ -10,7 +10,7 @@ This project ports Apple's open-source XNU kernel (xnu-8796, the iOS 16 generati
 
 - Boots from `fastboot boot` to the lock screen in **about 20 seconds**.
 - **GPU acceleration on the Adreno 530**: CoreAnimation's own OpenGL ES renderer runs on Mesa's freedreno driver, through our own kernel GPU driver.
-- Display updates **up to 60 Hz**. The GPU scales each frame onto the panel and the display flips between two buffers, so there is no tearing and no CPU copy. The UI animates at **54–58 frames/s** (home screen page swipes 54, Settings scrolling 58, measured with the tracer below at the standard clocks; 35 and 45 before patch 0203), and at 57–58 in both with the on-demand clock boost. What is left is CPU time, not the GPU (10–20 % busy): backboardd's render thread needs about 12 ms per frame, and an app's main thread sometimes more than one frame, e.g. SpringBoard for the first frames of a page swipe.
+- Display updates **up to 60 Hz**. The GPU scales each frame onto the panel and the display flips between two buffers, so there is no tearing and no CPU copy. The UI animates at **56–58 frames/s** (home screen page swipes 56, Settings scrolling 57–58, measured with the tracer below at the standard clocks; 35 and 45 before patch 0203), and at 57–58 in both with the on-demand clock boost. What is left is CPU time, not the GPU (10–20 % busy): backboardd's render thread needs about 11 ms per frame on average and about 17 ms in the middle of a home screen page swipe, and an app's main thread sometimes more than one frame, e.g. SpringBoard for the first frames of a page swipe.
 - Lock screen, home screen, App Library, Control Center, notification center, Settings, the stock iOS 16 wallpaper with its layered artwork, and **all stock Apple apps** (Weather, Calendar, Clock, Mail, Notes, Maps, Music, Calculator, Files, ...).
 - Touchscreen, power / volume buttons, **real battery percentage and charging**.
 - **Brightness control and display sleep**: the Control Center / Settings slider, and the screen fades out on lock and back in on wake.
@@ -93,7 +93,7 @@ Host tools besides Xcode 15.4 (unpacked at `research/xcode15/Xcode.app`; it runs
    sailfishwlan=1
    ```
 
-   Optional: `sweetiboost=1824 sweetiboostpwr=1478` (CPU clocks up while the UI moves: about 57–58 frames/s instead of 54–58, at the price of heat; 15–20 s of continuous animation can reach 85 °C, where the boost ends until the SoC has cooled). Boot-args are limited to 608 bytes; longer command lines are cut off silently. Join a network from Settings (or add `sailfishssid=` / `sailfishpsk=` to join at boot).
+   Optional: `sweetiboost=1824 sweetiboostpwr=1478` (CPU clocks up while the UI moves: about 57–58 frames/s instead of 56–58, at the price of heat; 15–20 s of continuous animation can reach 85 °C, where the boost ends until the SoC has cooled). Boot-args are limited to 608 bytes; longer command lines are cut off silently. Join a network from Settings (or add `sailfishssid=` / `sailfishpsk=` to join at boot).
 
 5. **Logs:** boot TWRP (`fastboot boot twrp.img`), then `tools/sweet-log-pull.sh OUT.txt`.
 
@@ -130,7 +130,7 @@ tools/sweet-trace/swipes.py OUT 0             # the first frames after each touc
 
 `trace.py` prints frames per second while animating, CPU time per frame for each thread, which thread a late frame waited for, and call trees (`dsc-syms.py` makes the symbol table of the shared cache). Wait a few minutes after boot before measuring: iOS's first-boot work keeps the cores busy and the SoC hot.
 
-What 0203 found and removed, per frame of a home screen swipe: about 15 GPU submits, each of which made the kernel flush every page of every buffer it listed (the pmap never clears the modified bit of wired mappings; a third of the render thread), a software SHA-256 signature on every Mach message, and a kernel call that always fails for every image CoreAnimation binds. `sweetgl.dylib` now flushes before a framebuffer-fetch draw only when that draw overlaps pixels drawn since the last flush (`SWEETGL_FBTRACK=0` turns that off) and answers the image call itself (`SWEETGL_WRAP=1` passes it on).
+What 0203 found and removed, per frame of a home screen swipe: about 15 GPU submits, each of which made the kernel flush every page of every buffer it listed (the pmap never clears the modified bit of wired mappings; a third of the render thread), a software SHA-256 signature on every Mach message, and a kernel call that always fails for every image CoreAnimation binds. `sweetgl.dylib` now flushes before a framebuffer-fetch draw only when that draw overlaps pixels drawn since the last flush (`SWEETGL_FBTRACK=0` turns that off) and answers the image call itself (`SWEETGL_WRAP=1` passes it on). `mesa.patch` lets freedreno merge render passes into one kernel submit although their buffers are shared ones, up to 6 command buffers at a time: about 4 submits per frame are left. (Merging a whole frame into one submit is slower: the GPU then starts only when the CPU is done, and the frame waits for it.)
 
 ## Credits
 

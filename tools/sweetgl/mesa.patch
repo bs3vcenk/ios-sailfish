@@ -1,5 +1,5 @@
 diff --git a/src/freedreno/drm/freedreno_bo.c b/src/freedreno/drm/freedreno_bo.c
-index 6eda810..ab48aa0 100644
+index 6eda8101e46..ab48aa06bd5 100644
 --- a/src/freedreno/drm/freedreno_bo.c
 +++ b/src/freedreno/drm/freedreno_bo.c
 @@ -12,6 +12,13 @@
@@ -16,8 +16,38 @@ index 6eda810..ab48aa0 100644
  simple_mtx_t table_lock = SIMPLE_MTX_INITIALIZER;
  simple_mtx_t fence_lock = SIMPLE_MTX_INITIALIZER;
  
+diff --git a/src/freedreno/drm/freedreno_ringbuffer_sp.c b/src/freedreno/drm/freedreno_ringbuffer_sp.c
+index 7f50fccba80..c35c8bb8b8c 100644
+--- a/src/freedreno/drm/freedreno_ringbuffer_sp.c
++++ b/src/freedreno/drm/freedreno_ringbuffer_sp.c
+@@ -311,8 +311,14 @@ should_defer(struct fd_submit *submit)
+    struct fd_submit_sp *fd_submit = to_fd_submit_sp(submit);
+ 
+    /* if too many bo's, it may not be worth the CPU cost of submit merging: */
++#ifndef __APPLE__
+    if (fd_submit->nr_bos > 30)
+       return false;
++#else
++   (void)fd_submit;
++   if (submit->pipe->dev->deferred_cmds > 6)
++      return false;
++#endif
+ 
+    /* On the kernel side, with 32K ringbuffer, we have an upper limit of 2k
+     * cmds before we exceed the size of the ringbuffer, which results in
+@@ -369,6 +375,10 @@ fd_submit_sp_flush(struct fd_submit *submit, int in_fence_fd, bool use_fence_fd)
+    if (pipe->no_implicit_sync)
+       has_shared = false;
+ 
++#ifdef __APPLE__
++   has_shared = false;
++#endif
++
+    assert(fd_fence_before(pipe->last_enqueue_fence, submit->fence));
+    pipe->last_enqueue_fence = submit->fence;
+ 
 diff --git a/src/freedreno/meson.build b/src/freedreno/meson.build
-index e8f01b8..a6c37f9 100644
+index e8f01b880bc..a6c37f90bf0 100644
 --- a/src/freedreno/meson.build
 +++ b/src/freedreno/meson.build
 @@ -22,7 +22,7 @@ subdir('ir2')
@@ -30,7 +60,7 @@ index e8f01b8..a6c37f9 100644
  endif
  
 diff --git a/src/gallium/drivers/freedreno/freedreno_resource.c b/src/gallium/drivers/freedreno/freedreno_resource.c
-index 29134ba..0c3fdbb 100644
+index 29134ba1337..0c3fdbb5124 100644
 --- a/src/gallium/drivers/freedreno/freedreno_resource.c
 +++ b/src/gallium/drivers/freedreno/freedreno_resource.c
 @@ -1745,6 +1745,12 @@ fd_layout_resource_for_handle(struct fd_resource *rsc, struct winsys_handle *han
