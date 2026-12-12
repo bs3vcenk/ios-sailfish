@@ -39,6 +39,9 @@ screen (image versions v8-v14 in NOTES.md):
                   kills), no cloud-configuration UI
   Setup           skipped: SetupDone, SetupFinishedAllSteps, SetupVersion 11,
                   mini-buddy flags off
+  location        Location Services on: LocationServicesEnabledIn8.0 in mobile's
+                  com.apple.locationd preferences (the switch Setup's Location
+                  page sets; Setup is skipped, so it would stay off)
   activation      mobileactivationd data ark seeded; the actual Activated state
                   comes from its Hactivation branch, selected by the /chosen
                   security-status properties in tools/mkadt.py
@@ -183,6 +186,7 @@ def main():
                            'ShouldRunKeychainSyncMiniBuddy', 'ShouldRunMesaMiniBuddy',
                            'ShouldRunPaymentMiniBuddy', 'ShouldRunStandardMiniBuddy',
                            'SilentICDPUpgrade')})
+    merge_pref(root, 'com.apple.locationd', {'LocationServicesEnabledIn8.0': True})
     merge_pref(root, 'com.apple.managedconfiguration.notbackedup', {
         'LockdownActivationIndicatesCloudConfigurationAvailable': False})
 

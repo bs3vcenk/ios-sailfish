@@ -6,14 +6,15 @@ fork trees, and hakios). These are their claims; none has been reproduced here y
 
 Already working here, for reference: GPU (GLES on the Adreno 530, 56-58 fps), display, touch, buttons, battery
 and charging, brightness and display sleep, Wi-Fi (WPA2-PSK), Bluetooth pairing, haptics, thermal governor,
-TCC grants (Photos, Music, Podcasts and Health open; xnu 0204).
+TCC grants (Photos, Music, Podcasts and Health open; xnu 0204),
+Location Services with Wi-Fi positioning.
 
 ## Priority order
 
 Cheapest and most useful first.
 
 1. ~~**Sandbox extensions for TCC** (Photos, Music, Podcasts, Health)~~ done in xnu 0204
-2. **Location Services on**
+2. ~~**Location Services on**~~ done (Wi-Fi positioning; needs `sailfishbt=1`)
 3. **Bluetooth audio (A2DP)**: the codec stand-in
 4. **Speaker and microphones** (ADSP)
 5. **Sensors** (rotation, compass, motion)
@@ -36,12 +37,28 @@ USB networking, keychain storage, Wi-Fi improvements, camera, cellular.
   no longer crash.
 - **Source:** SourceQuality/ios-taimen `NOTES-taimen.md`, boots 142-148 (2026-10-25).
 
-### 2. Location Services
+### 2. Location Services (done)
 
-- We already remove fairplayd.H2 (`tools/sweet-root-tweaks.py`), which is what unblocked locationd on ios-umi.
-- locationd reads `LocationServicesEnabledIn8.0` from **mobile's** `com.apple.locationd` preferences
-  (`CFPreferencesCopyValue(.., "mobile", AnyHost)`), not root's. Write it with the boot-time installer.
-- ios-umi then gets a position from Wi-Fi positioning ("Weather shows the city"); no GPS needed.
+- **Switch:** locationd reads `LocationServicesEnabledIn8.0` from **mobile's** `com.apple.locationd` preferences,
+  not root's. `tools/sweet-root-tweaks.py` sets it on a new root. On an installed root: copy
+  `/private/var/mobile/Library/Preferences/com.apple.locationd.plist` out with `tools/hfsread.py`, add the key,
+  and put it back with the boot-time installer (`tools/mkinstall.py --file`, mkboot `INSTALL=`). (fairplayd.H2 is
+  already removed by `tools/sweet-root-tweaks.py`, which is what unblocked locationd on ios-umi.)
+- **Result (2026-12-12):** Weather and Maps show "Allow ... to use your location?"; after allowing, Weather names
+  the city for My Location. The position comes from Wi-Fi positioning (locationd's scan, then Apple's server over
+  `en0`); there is no GPS driver.
+- **Needs Bluetooth up (`sailfishbt=1`).** Without it bluetoothd crash-loops ("Bluetooth fatal error", 20-30
+  launches in 4 minutes) and locationd's shared worker queue blocks in MobileBluetooth's attach
+  (`_MBTAsyncAttach`, a synchronous XPC to bluetoothd). Location requests are then accepted but never reach the
+  Wi-Fi provider, and locationd ends itself every ~4 minutes ("Heartbeat underflow; going to crash now!").
+- **Needs a reliable Wi-Fi join:** xnu 0205 (a scanned network's channel from the beacon's DS Parameter Set, not
+  the channel the frame was received on; before, 2 of 4 boots tried to join one channel off and failed).
+- **Still open:**
+  - Settings > Privacy & Security has no Location Services row. ios-umi found the cause: the page asks
+    CoreTelephony (`getSubscriptionInfoWithError:`) first, which fails without CommCenter; putting
+    `com.apple.CommCenter-noncellular` back into `launchd.plist` brought the row back there (CommCenter then
+    crash-loops but answers). qcom-toolbox/ios-umi `NOTES.md` 2026-11-01.
+  - Weather has no forecast (needs sapd, below); Maps does not draw its map (needs Metal, item 6).
 - **Sources:** ios-taimen `tools/taimen/mkrootfix.py --locationd` and `NOTES-taimen.md` boots 190-193;
   qcom-toolbox/ios-umi `NOTES.md` 2026-10-31.
 

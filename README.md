@@ -15,6 +15,7 @@ This project ports Apple's open-source XNU kernel (xnu-8796, the iOS 16 generati
 - Touchscreen, power / volume buttons, **real battery percentage and charging**.
 - **Brightness control and display sleep**: the Control Center / Settings slider, and the screen fades out on lock and back in on wake.
 - **Photos, Music, Podcasts and Health open** (patch 0204: the sandbox stand-in issues the extension tokens that tccd attaches to every privacy grant; before, Photos' assetsd aborted and Music crashed at launch).
+- **Location Services**: apps ask for permission and get a position from Wi-Fi positioning (Weather names the city). No GPS. Needs Bluetooth up (`sailfishbt=1`): without it bluetoothd crash-loops and locationd hangs behind it.
 - **Wi-Fi**: the Settings Wi-Fi page lists networks, joins WPA2 networks with a password, forgets and rejoins; iOS gets its address by DHCP and Safari loads pages.
 
 ## What works
