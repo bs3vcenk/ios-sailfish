@@ -1,0 +1,147 @@
+# Roadmap
+
+What other XNU-on-Android ports have working that this port does not, and where each one is documented.
+Compiled 2026-12-12 from the ports' own READMEs, notes and commit messages (the ios-sweet and ios-sailfish
+fork trees, and hakios). These are their claims; none has been reproduced here yet.
+
+Already working here, for reference: GPU (GLES on the Adreno 530, 56-58 fps), display, touch, buttons, battery
+and charging, brightness and display sleep, Wi-Fi (WPA2-PSK), Bluetooth pairing, haptics, thermal governor.
+
+## Priority order
+
+Cheapest and most useful first.
+
+1. **Sandbox extensions for TCC** (Photos, Music, Podcasts, Health)
+2. **Location Services on**
+3. **Bluetooth audio (A2DP)**: the codec stand-in
+4. **Speaker and microphones** (ADSP)
+5. **Sensors** (rotation, compass, motion)
+6. **Metal** (Maps, Weather's effects, Photos)
+
+Then, as wanted: Weather data and App Store browsing (sapd), video and HEIC decode, flashlight, SSH,
+USB networking, keychain storage, Wi-Fi improvements, camera, cellular.
+
+## Items
+
+### 1. Sandbox extensions for TCC
+
+- **Symptom:** Music crashes at launch in `-[MPMediaLibrary _MediaLibrary_coreLibrary]` (NULL database path);
+  Photos' assetsd throws "requires TCCPhotosService access". Not yet confirmed on this phone.
+- **Cause:** tccd attaches a sandbox extension to every grant. Our sandbox policy refuses op 5 (extension issue)
+  and op 6 (consume) with `ENOENT` (`xnu/patches/0050-sweet-sandbox-policy.patch:30-33`), so tccd's preflight
+  answers "denied".
+- **Fix elsewhere:** ios-taimen xnu 0313 issues a token (class and path, `;`-separated) for op 5 and accepts any
+  consume for op 6 (a fresh handle). Photos, Music, Podcasts and Health open afterwards. ios-umi did the same in
+  kernel 0301.
+- **Source:** SourceQuality/ios-taimen `NOTES-taimen.md`, boots 142-148 (2026-10-25).
+
+### 2. Location Services
+
+- We already remove fairplayd.H2 (`tools/sweet-root-tweaks.py`), which is what unblocked locationd on ios-umi.
+- locationd reads `LocationServicesEnabledIn8.0` from **mobile's** `com.apple.locationd` preferences
+  (`CFPreferencesCopyValue(.., "mobile", AnyHost)`), not root's. Write it with the boot-time installer.
+- ios-umi then gets a position from Wi-Fi positioning ("Weather shows the city"); no GPS needed.
+- **Sources:** ios-taimen `tools/taimen/mkrootfix.py --locationd` and `NOTES-taimen.md` boots 190-193;
+  qcom-toolbox/ios-umi `NOTES.md` 2026-10-31.
+
+### 3. Bluetooth audio (A2DP)
+
+- **Our state:** the speaker connects and stays connected (xnu 0202), but there is no sound and mediaserverd
+  aborts on playback.
+- **Likely fix:** tlnlyb2/ios-sweet (also angelo-lign/ios-sweet), commit "Bluetooth audio plays: SweetCodec
+  'Hawking' device, btd at 3.2 Mbaud": VirtualAudio built the AP -> A2DP route but dropped it, because every route
+  of the default virtual audio device needs a mandatory codec device. A stand-in codec device fixed it. Their
+  "Skywalk privileges by entitlement" commit is the part we already did in 0202.
+- **Other ports with A2DP:** Yofuness/ios-sunfish (A2DP AAC + AVRCP + HFP), aTechGeekDev/ios-apollo (A2DP, HFP,
+  AVRCP; UART at 921600 because 115200 stuttered).
+
+### 4. Speaker and microphones
+
+- **Our state:** the ADSP is not started.
+- **Best reference:** ios-taimen (Pixel 2 XL, MSM8998, the closest SoC to ours). Both TAS2557 speaker amps play
+  through the ADSP; the microphones reach iOS through the WCD9340 codec over SLIMbus, with the ADSP as bus manager.
+  Voice Memos records and plays back. `docs/taimen-audio-plan.md`, `docs/taimen-mic-plan.md`.
+- Also: ios-umi (speaker through the ADSP to a CS35L41, `SweetAudio.driver` + `/dev/sweet-audio`; mics not yet),
+  lopro104/ios-sunfish (speaker and mic).
+
+### 5. Sensors
+
+- **Reference:** ios-taimen reads accelerometer, gyroscope, magnetometer, barometer, ambient light and proximity
+  from the SLPI sensor hub over QMI. The screen rotates, Compass works, and CoreMotion gets device motion from a
+  sensor fusion in the kernel. Details: `NOTES-taimen.md` boots 175-199 (synthetic gyro 0339 for locationd's
+  orientation detector, `CLCompass7` heading in 0350, locationd's `motionCaps` bits).
+- ios-umi has ambient light only (SLPI over QRTR/SEE).
+
+### 6. Metal
+
+- The earlier note "Metal not feasible" only ruled out Vulkan drivers (Turnip is a6xx+).
+- **Reference:** ios-taimen's SweetMetal (`tools/sweetmtl`) runs on an a5xx GPU (Adreno 540): it translates Metal
+  shaders with metal2vulkan and runs them on Mesa's Gallium driver, without a Vulkan driver. Maps draws its map,
+  searches and shows Look Around. Pieces it needed: `setDepthClipMode:`, multisample resolve, sRGB pipeline
+  variants, framebuffer fetch (`sampleRateShading` on the a540), and `CA_DISABLE_DETACHED=1` in sweetgl (otherwise
+  Maps' controls disappear).
+- Others: ios-umi (Turnip, Adreno 650), hakios (its own driver, "Arcturus").
+
+### Weather data and App Store browsing (sapd)
+
+- **Cause:** Apple requires an `X-Apple-ActionSignature` header on App Store storefront and catalog requests,
+  Weather's forecasts and WeatherKit's token. It comes from FairPlay SAP ("Mescal"), which fails here
+  (`AMSFairPlayGetHardwareInfo -42184`, `SAPInit -42605`).
+- **Fix:** oosexgang/hakios-xnu-kernel `tools/sapd/README.md`. sapd is an HTTP signer on `127.0.0.1:8099`,
+  built on ipatool v2.7.0's SAP engine, which runs the x86-64 CoreFP from an OS X 10.9 update inside the Unicorn
+  emulator. `components/apple-id/src/inject_mescal.m` replaces `-[AMSMescalSession signData:bag:error:]`,
+  `+[AMSMescal signaturePromiseFromData:type:bag:]` and `-[AMSMescalFairPlay signData:error:]` in the App Store,
+  its daemons, the media apps, Weather and WeatherKit's token service. For the App Store also: `inject_store.c`
+  (answers `-[ACAccount ams_storefront]`), `inject_mad.c` (mobileactivationd reports "Activated"), and a
+  fairplayd.H2 stand-in so FairPlay calls fail fast.
+- **Result there:** the App Store opens on Today; Weather shows the forecast. No sign-in, purchases or downloads.
+- **Needed here:** build sapd ourselves (no binary may be published: it contains Apple's code; ~45 MB); the
+  `dynamic-codesigning` entitlement for the emulator (check our AMFI); a way to inject the dylibs (hakios uses
+  `kern.exec_inject`); check the hooked methods on 16.7.16 (hakios is on 16.5/26/27).
+- Related: SuperProgramer64/HackiCloud does iCloud sign-in in Settings by signing on the owner's Mac over USB
+  (hakios Poco X6 Pro only).
+
+### Video and HEIC decode
+
+- We decode neither (HEIC wallpaper layers are converted to PNG at build time).
+- Yofuness/ios-sunfish: VideoToolbox hardware decode on Venus inside mediaserverd ("vtvenus", 60 fps,
+  bit-exact). coreycusick/ios-guacamole: video plays once the display takes NV12 (`420v`/`420f`) layers.
+  ios-taimen: video plays in Safari. ios-umi: HEIC decodes after IOSurface plane strides (0300) and use counts
+  (0303).
+
+### Flashlight
+
+- lopro104/ios-sunfish and aTechGeekDev/ios-apollo: the PMIC flash LED plus the Control Center button.
+
+### SSH / Sileo
+
+- lopro104/ios-sunfish (OpenSSH over Wi-Fi, key login), ios-umi, tosasitill/ios_plj110 (Sileo, Procursus).
+  Would replace the TWRP / installer round trip for pushing files.
+
+### USB networking and logs over USB
+
+- ios-taimen: CDC-NCM USB gadget to the PC, the kernel log streamed over it, `tools/taimen/phonectl.py` taps,
+  swipes, types and takes screenshots; `tools/taimen/autoboot.sh` for unattended boots. ios-umi: USB Ethernet and
+  kernel log. Would shorten our debug loop (today: reboot to TWRP to pull logs).
+
+### Keychain storage
+
+- We have a stub keystore. aTechGeekDev/ios-apollo xnu 0134 (keychain wrap/unwrap), qcom-toolbox/ios-umi 0288/0289
+  (wrap key bound to the phone, from socinfo; 0288 panicked, 0289 works), xNekom/ios-mondrian (class keys).
+
+### Wi-Fi improvements
+
+- Ours is WPA2-PSK only, 5 GHz scanned passively. ios-umi: open + WPA2, 2.4 and 5 GHz, ~270 Mbit/s down at 5 GHz.
+
+### Camera
+
+- GiaSen/Bergamota: front and back cameras, viewfinder, zoom, video recording. coreycusick/ios-guacamole: a
+  synthetic sensor (AppleCamera IOService) for live preview and photos.
+
+### Cellular
+
+- ios-umi: Snapdragon X55, SIM, LTE registration and data. tosasitill/ios_plj110: SMS and IMS work.
+
+## Not working on any port
+
+Fingerprint / Touch ID, Face ID and the Secure Enclave, NFC, GPS, App Store sign-in and downloads.
