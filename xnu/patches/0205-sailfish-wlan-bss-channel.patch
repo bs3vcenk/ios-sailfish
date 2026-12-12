@@ -1,0 +1,43 @@
+diff --git a/bsd/dev/sailfish_wlan.c b/bsd/dev/sailfish_wlan.c
+index 8c387d9..09953e7 100644
+--- a/bsd/dev/sailfish_wlan.c
++++ b/bsd/dev/sailfish_wlan.c
+@@ -2176,7 +2176,6 @@ scan:
+ 			struct wl_net *net = &wl_nets[wl_nnets++];
+ 			nseen++;
+ 			memcpy(net->bssid, bssid, 6);
+-			net->ch = ch;
+ 			net->snr = snr;
+ 			net->bint = fr[32] | fr[33] << 8;
+ 			net->cap = fr[34] | fr[35] << 8;
+@@ -2185,6 +2184,7 @@ scan:
+ 			net->ssid_len = 0;
+ 			char ssid[33] = "";
+ 			const uint8_t *rsn = NULL;
++			uint32_t ie_ch = 0;
+ 			for (uint32_t o = 36; o + 2 <= flen && o + 2 + fr[o + 1] <= flen; o += 2 + fr[o + 1]) {
+ 				if (fr[o] == 0 && fr[o + 1] <= 32 && !ssid[0]) {
+ 					net->ssid_len = fr[o + 1];
+@@ -2195,8 +2195,22 @@ scan:
+ 					ssid[fr[o + 1]] = 0;
+ 				} else if (fr[o] == 0x30 && fr[o + 1] + 2u <= sizeof(wl_bss.rsn)) {
+ 					rsn = &fr[o];
++				} else if (fr[o] == 3 && fr[o + 1] == 1 && fr[o + 2] != 0) {
++					ie_ch = fr[o + 2];              /* DS Parameter Set: current channel */
++				} else if (fr[o] == 61 && fr[o + 1] >= 1 && fr[o + 2] != 0 && !ie_ch) {
++					ie_ch = fr[o + 2];              /* HT Operation: primary channel */
+ 				}
+ 			}
++			/*
++			 * 0205: the channel the AP says it is on, not the one the frame was received on. A 2.4 GHz
++			 * beacon is also heard on the neighbouring channels; when the first copy of our AP's
++			 * beacon came in one channel off (AP on 1, heard on 2), the join went to the wrong
++			 * channel and authentication got no answer (5 tries, "stage 4 FAILED": 2 of 4 boots).
++			 */
++			if (ie_ch && ie_ch != ch && (ie_ch <= 14) == (ch <= 14)) {
++				ch = ie_ch;
++			}
++			net->ch = ch;
+ 			/* Our network: prefer 2.4 GHz (no passive/DFS rules), then the stronger signal. */
+ 			if (!wl_net_up && wl_ssid[0] && strcmp(ssid, wl_ssid) == 0 && rsn &&
+ 			    (!wl_bss.found || (ch <= 14 && wl_bss.ch > 14) || ((ch <= 14) == (wl_bss.ch <= 14) && snr > wl_bss.snr))) {
