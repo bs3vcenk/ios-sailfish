@@ -14,6 +14,7 @@ This project ports Apple's open-source XNU kernel (xnu-8796, the iOS 16 generati
 - Lock screen, home screen, App Library, Control Center, notification center, Settings, the stock iOS 16 wallpaper with its layered artwork, and **all stock Apple apps** (Weather, Calendar, Clock, Mail, Notes, Maps, Music, Calculator, Files, ...).
 - Touchscreen, power / volume buttons, **real battery percentage and charging**.
 - **Brightness control and display sleep**: the Control Center / Settings slider, and the screen fades out on lock and back in on wake.
+- **Photos, Music, Podcasts and Health open** (patch 0204: the sandbox stand-in issues the extension tokens that tccd attaches to every privacy grant; before, Photos' assetsd aborted and Music crashed at launch).
 - **Wi-Fi**: the Settings Wi-Fi page lists networks, joins WPA2 networks with a password, forgets and rejoins; iOS gets its address by DHCP and Safari loads pages.
 
 ## What works

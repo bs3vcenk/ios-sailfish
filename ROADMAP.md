@@ -5,13 +5,14 @@ Compiled 2026-12-12 from the ports' own READMEs, notes and commit messages (the 
 fork trees, and hakios). These are their claims; none has been reproduced here yet.
 
 Already working here, for reference: GPU (GLES on the Adreno 530, 56-58 fps), display, touch, buttons, battery
-and charging, brightness and display sleep, Wi-Fi (WPA2-PSK), Bluetooth pairing, haptics, thermal governor.
+and charging, brightness and display sleep, Wi-Fi (WPA2-PSK), Bluetooth pairing, haptics, thermal governor,
+TCC grants (Photos, Music, Podcasts and Health open; xnu 0204).
 
 ## Priority order
 
 Cheapest and most useful first.
 
-1. **Sandbox extensions for TCC** (Photos, Music, Podcasts, Health)
+1. ~~**Sandbox extensions for TCC** (Photos, Music, Podcasts, Health)~~ done in xnu 0204
 2. **Location Services on**
 3. **Bluetooth audio (A2DP)**: the codec stand-in
 4. **Speaker and microphones** (ADSP)
@@ -23,16 +24,16 @@ USB networking, keychain storage, Wi-Fi improvements, camera, cellular.
 
 ## Items
 
-### 1. Sandbox extensions for TCC
+### 1. Sandbox extensions for TCC (done, xnu 0204)
 
-- **Symptom:** Music crashes at launch in `-[MPMediaLibrary _MediaLibrary_coreLibrary]` (NULL database path);
-  Photos' assetsd throws "requires TCCPhotosService access". Not yet confirmed on this phone.
-- **Cause:** tccd attaches a sandbox extension to every grant. Our sandbox policy refuses op 5 (extension issue)
-  and op 6 (consume) with `ENOENT` (`xnu/patches/0050-sweet-sandbox-policy.patch:30-33`), so tccd's preflight
-  answers "denied".
-- **Fix elsewhere:** ios-taimen xnu 0313 issues a token (class and path, `;`-separated) for op 5 and accepts any
-  consume for op 6 (a fresh handle). Photos, Music, Podcasts and Health open afterwards. ios-umi did the same in
-  kernel 0301.
+- **Was:** assetsd aborted with "assetsd requires TCCPhotosService access" and Music died at launch (SIGSEGV),
+  both confirmed on this phone with kernel 0203.
+- **Cause:** tccd attaches a sandbox extension to every grant. The sandbox policy refused op 5 (extension issue)
+  and op 6 (consume) with `ENOENT`, so tccd's preflight answered "denied".
+- **Fix:** `xnu/patches/0204-sweet-sandbox-extensions.patch`, after ios-taimen xnu 0313: op 5 issues a token
+  (class and path, `;`-separated), op 6 accepts any consume and returns a fresh handle.
+- **Result (2026-12-12):** Music, Photos, Podcasts and Health open to their welcome screens; assetsd and Music
+  no longer crash.
 - **Source:** SourceQuality/ios-taimen `NOTES-taimen.md`, boots 142-148 (2026-10-25).
 
 ### 2. Location Services
