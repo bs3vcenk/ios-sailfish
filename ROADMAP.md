@@ -112,6 +112,15 @@ Done out of order, because it shortens every test: ~~USB networking and logs ove
   Maps' controls disappear).
 - Others: ios-umi (Turnip, Adreno 650), hakios (its own driver, "Arcturus").
 
+### Fingerprint sensor as a home button (not possible with a plain driver)
+
+- **Checked 2026-12-13:** the FPC sensor's SPI pins are GPIO 81-84 (BLSP5), and TrustZone owns them: reading
+  the TLMM register of gpio81 from the kernel resets the phone. All other pins from 62 to 149 read fine.
+  (For the same reason, never read `/sys/kernel/debug/gpio` in TWRP: the dump touches every pin and resets.)
+- The interrupt pin (GPIO 86) reads high and stays high: the sensor raises it after reset and only an SPI
+  command clears it or arms finger detection.
+- **Only route left:** load Android's fingerprint trusted app into QSEE and speak its protocol. Not attempted.
+
 ### Weather data and App Store browsing (sapd)
 
 - **Cause:** Apple requires an `X-Apple-ActionSignature` header on App Store storefront and catalog requests,
