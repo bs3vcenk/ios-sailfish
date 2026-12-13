@@ -1,0 +1,179 @@
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index ea94b15..c08ca37 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -73,6 +73,7 @@ enum {
+ #define SWEET_SURFACE_ROW_ALIGN         64
+ #define SWEET_SURFACE_TIMESTAMPS        0x800   /* offset in the state page */
+ #define SWEET_SURFACE_STATE_SEED        0xc     /* u32 in the state page */
++#define SWEET_SURFACE_STATE_USE         0x18    /* 0211: u64 use count, IOSurfaceIsInUse reads it */
+ #define kIOSurfaceLockReadOnly          0x1
+ 
+ static IOLock       *sweet_surface_lock;
+@@ -88,11 +89,11 @@ OSDefineMetaClassAndStructors(SweetSurface, OSObject);
+ void
+ SweetSurface::free()
+ {
+-	if (OSDynamicCast(IOBufferMemoryDescriptor, memory) != NULL) {
++	if (!sharesParent && OSDynamicCast(IOBufferMemoryDescriptor, memory) != NULL) {
+ 		OSAddAtomic64(-(SInt64)allocSize, (volatile SInt64 *)&sweet_surface_wired);
+ 	}
+ 	OSSafeReleaseNULL(kernelMap);
+-	if (clientMemory && memory != NULL) {
++	if (clientMemory && !sharesParent && memory != NULL) {
+ 		memory->complete();
+ 	}
+ 	OSSafeReleaseNULL(memory);
+@@ -393,8 +394,9 @@ public:
+ 	IOMemoryMap  *data;
+ 	IOMemoryMap  *state;
+ 	uint32_t      count;
++	uint32_t      uses;         /* 0211: this client's use counts, given back when the view goes */
+ 
+-	bool init() APPLE_KEXT_OVERRIDE { return OSObject::init(); }
++	bool init() APPLE_KEXT_OVERRIDE { uses = 0; return OSObject::init(); }
+ 	void free() APPLE_KEXT_OVERRIDE;
+ };
+ 
+@@ -405,6 +407,11 @@ SweetSurfaceRef::free()
+ {
+ 	OSSafeReleaseNULL(data);
+ 	OSSafeReleaseNULL(state);
++	if (surface != NULL && uses != 0 && surface->state != NULL) {
++		OSAddAtomic64(-(SInt64)uses, (volatile SInt64 *)((uint8_t *)surface->state->getBytesNoCopy() +
++		    SWEET_SURFACE_STATE_USE));
++		uses = 0;
++	}
+ 	if (surface != NULL) {
+ 		sweet_surface_put(surface);
+ 		surface->release();
+@@ -457,6 +464,8 @@ public:
+ 	IOExternalTrap *getTargetAndTrapForIndex(IOService **targetP, UInt32 index) APPLE_KEXT_OVERRIDE;
+ 
+ 	IOReturn trapUseCount(void *id, void *category, void *, void *, void *, void *);
++	IOReturn trapUseCountDown(void *id, void *category, void *, void *, void *, void *);
++	IOReturn useCountAdd(uint32_t id, int delta);
+ 	IOReturn trapLock(void *id, void *options, void *seedOut, void *, void *, void *);
+ 	IOReturn trapUnlock(void *id, void *options, void *seedOut, void *, void *, void *);
+ 	IOReturn trapRelease(void *id, void *, void *, void *, void *, void *);
+@@ -764,6 +773,48 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
+ 				ret = kIOReturnNoResources;
+ 			}
+ 		}
++	} else if (ret == kIOReturnSuccess && s->parentID != 0) {
++		/*
++		 * 0211 (ios-umi 0302): child surfaces (IOSurfaceCreateChildSurface: create with the parent's
++		 * id as scalar 0) are views of the parent's memory; their offset and plane offsets count from
++		 * its start. They got fresh memory, so what was written through a child never reached the
++		 * parent: CMPhoto decodes HEIC tiles into children of the output image (boot heic1: four of
++		 * six images stayed blank).
++		 */
++		SweetSurface *parent = sweet_surface_copy(s->parentID);
++		uint32_t base = parent != NULL && parent->clientMemory ? parent->offset : 0;
++		uint64_t used = (uint64_t)base + s->offset + (uint64_t)s->bytesPerRow * sweet_div_up(s->height, s->elementHeight);
++		for (uint32_t i = 0; i < s->planeCount; i++) {
++			if ((uint64_t)base + s->planes[i].offset + s->planes[i].size > used) {
++				used = (uint64_t)base + s->planes[i].offset + s->planes[i].size;
++			}
++		}
++		if (parent == NULL || parent->memory == NULL) {
++			ret = kIOReturnNotFound;
++		} else if (used > parent->allocSize) {
++			ret = kIOReturnBadArgument;
++		} else {
++			s->memory = parent->memory;
++			s->memory->retain();
++			s->allocSize = parent->allocSize;
++			s->mapCache = parent->mapCache;
++			s->readOnly = parent->readOnly;
++			s->offset += base;
++			for (uint32_t i = 0; i < s->planeCount; i++) {
++				s->planes[i].offset += base;
++			}
++			s->sharesParent = true;
++			if (!sweet_surface_publish(s)) {
++				ret = kIOReturnNoResources;
++			}
++		}
++		static uint32_t told_child;
++		if (told_child++ < 16) {
++			IOLog("SWEET SURF: child of %u: %ux%u fmt 0x%x offset %u bpr %u planes %u (needs %llu of %u) -> 0x%x\n",
++			    s->parentID, s->width, s->height, s->pixelFormat, s->offset, s->bytesPerRow, s->planeCount, used,
++			    parent ? parent->allocSize : 0, ret);
++		}
++		OSSafeReleaseNULL(parent);
+ 	} else if (ret == kIOReturnSuccess) {
+ 		IOBufferMemoryDescriptor *mem = NULL;
+ 		if ((uint64_t)OSAddAtomic64(s->allocSize, (volatile SInt64 *)&sweet_surface_wired) +
+@@ -891,10 +942,48 @@ IOSurfaceRootUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
+ }
+ 
+ IOReturn
+-IOSurfaceRootUserClient::trapUseCount(__unused void *id, __unused void *category,
++IOSurfaceRootUserClient::trapUseCount(void *id, __unused void *category,
+     void *, void *, void *, void *)
+ {
+-	return kIOReturnSuccess;
++	return useCountAdd((uint32_t)(uintptr_t)id, 1);
++}
++
++IOReturn
++IOSurfaceRootUserClient::trapUseCountDown(void *id, __unused void *category,
++    void *, void *, void *, void *)
++{
++	return useCountAdd((uint32_t)(uintptr_t)id, -1);
++}
++
++/*
++ * 0211 (ios-umi 0303): traps 0/1 (IOSurfaceIncrementUseCount / Decrement, any category) keep the
++ * surface's use count in its state page (+0x18, u64), where IOSurfaceIsInUse reads it. They were
++ * ignored: every surface was "not in use", and CoreVideo pools handed out buffers still in use, so
++ * CMPhoto's HEIC tiles overwrote each other (boot heic1: one image's pixels changed from decode to
++ * decode). Counted per client view too, so a client that goes away gives its counts back.
++ */
++IOReturn
++IOSurfaceRootUserClient::useCountAdd(uint32_t id, int delta)
++{
++	IOReturn ret = kIOReturnNotFound;
++	IOLockLock(fLock);
++	for (unsigned int i = 0; i < fRefs->getCount(); i++) {
++		SweetSurfaceRef *ref = (SweetSurfaceRef *)fRefs->getObject(i);
++		if (ref->surface == NULL || ref->surface->id != id || ref->surface->state == NULL) {
++			continue;
++		}
++		if (delta < 0 && ref->uses == 0) {
++			ret = kIOReturnUnderrun;
++			break;
++		}
++		ref->uses += delta;
++		OSAddAtomic64(delta, (volatile SInt64 *)((uint8_t *)ref->surface->state->getBytesNoCopy() +
++		    SWEET_SURFACE_STATE_USE));
++		ret = kIOReturnSuccess;
++		break;
++	}
++	IOLockUnlock(fLock);
++	return ret;
+ }
+ 
+ static IOReturn
+@@ -968,7 +1057,7 @@ IOSurfaceRootUserClient::trapRelease(void *id, void *, void *, void *, void *, v
+ 
+ static IOExternalTrap sweet_surface_traps[] = {
+ 	[kSweetSurfaceTrapIncrementUse]  = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUseCount },
+-	[kSweetSurfaceTrapDecrementUse]  = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUseCount },
++	[kSweetSurfaceTrapDecrementUse]  = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUseCountDown },
+ 	[kSweetSurfaceTrapLock]          = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapLock },
+ 	[kSweetSurfaceTrapUnlock]        = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUnlock },
+ 	[kSweetSurfaceTrapRelease]       = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapRelease },
+diff --git a/iokit/Kernel/arm/SweetSurface.h b/iokit/Kernel/arm/SweetSurface.h
+index 41be9ea..5813b8e 100644
+--- a/iokit/Kernel/arm/SweetSurface.h
++++ b/iokit/Kernel/arm/SweetSurface.h
+@@ -41,6 +41,7 @@ public:
+ 	IOMemoryMap              *kernelMap;    /* lazily created for kernel copies */
+ 	bool                      clientMemory; /* the creator's pages (IOSurfaceAddress), prepared */
+ 	bool                      readOnly;     /* ...from a read-only mapping: mapped read-only */
++	bool                      sharesParent; /* 0211: child surface, memory is the parent's (not counted, not completed) */
+ 
+ 	bool init() APPLE_KEXT_OVERRIDE { return OSObject::init(); }
+ 	void free() APPLE_KEXT_OVERRIDE;

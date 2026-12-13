@@ -1,0 +1,45 @@
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index c08ca37..71e4de7 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -356,6 +356,10 @@ sweet_surface_layout(SweetSurface *s, OSDictionary *props)
+ 			p->bytesPerElement = (uint16_t)sweet_dict_u32(pd, "IOSurfacePlaneBytesPerElement", 1);
+ 			p->elementWidth = (uint8_t)sweet_dict_u32(pd, "IOSurfacePlaneElementWidth", 1);
+ 			p->elementHeight = (uint8_t)sweet_dict_u32(pd, "IOSurfacePlaneElementHeight", 1);
++			p->extLeft = sweet_dict_u32(pd, "IOSurfacePlaneExtendedPixelsOnLeft", 0);
++			p->extRight = sweet_dict_u32(pd, "IOSurfacePlaneExtendedPixelsOnRight", 0);
++			p->extTop = sweet_dict_u32(pd, "IOSurfacePlaneExtendedPixelsOnTop", 0);
++			p->extBottom = sweet_dict_u32(pd, "IOSurfacePlaneExtendedPixelsOnBottom", 0);
+ 			if (p->width > SWEET_SURFACE_MAX_DIM || p->height > SWEET_SURFACE_MAX_DIM ||
+ 			    p->bytesPerElement > 64 || p->elementWidth == 0 || p->elementHeight == 0) {
+ 				return kIOReturnBadArgument;
+@@ -649,6 +653,17 @@ sweet_surface_fill_result(SweetSurface *s, SweetSurfaceRef *ref, uint8_t *out)
+ 		memcpy(p + 0x18, &pl->bytesPerElement, 2);
+ 		p[0x1a] = pl->elementWidth;
+ 		p[0x1b] = pl->elementHeight;
++		/*
++		 * 0212: the padding around a plane (IOSurfaceClientGetExtendedPixelsOfPlane reads client
++		 * +0x140 + 0x80 i: left, right, top, bottom). It was 0, so a buffer made with room for the
++		 * codec's block size looked too small in the process that decodes into it: mediaserverd,
++		 * boot heic3, "Pixel buffer needs to be at least 864x384, but got 856x376 ... 0/0 edge", and
++		 * every HEIC that mediaserverd decodes stayed blank.
++		 */
++		put32(p, 0x70, pl->extLeft);
++		put32(p, 0x74, pl->extRight);
++		put32(p, 0x78, pl->extTop);
++		put32(p, 0x7c, pl->extBottom);
+ 	}
+ }
+ 
+diff --git a/iokit/Kernel/arm/SweetSurface.h b/iokit/Kernel/arm/SweetSurface.h
+index 5813b8e..3954bfd 100644
+--- a/iokit/Kernel/arm/SweetSurface.h
++++ b/iokit/Kernel/arm/SweetSurface.h
+@@ -22,6 +22,7 @@ struct sweet_surface_plane {
+ 	uint32_t width, height, bytesPerRow, offset, size;
+ 	uint16_t bytesPerElement;
+ 	uint8_t  elementWidth, elementHeight;
++	uint32_t extLeft, extRight, extTop, extBottom;  /* 0212: IOSurfacePlaneExtendedPixelsOn... */
+ };
+ 
+ class SweetSurface : public OSObject {

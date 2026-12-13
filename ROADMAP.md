@@ -122,13 +122,26 @@ Done out of order, because it shortens every test: ~~USB networking and logs ove
 - Related: SuperProgramer64/HackiCloud does iCloud sign-in in Settings by signing on the owner's Mac over USB
   (hakios Poco X6 Pro only).
 
-### Video and HEIC decode
+### Video and HEIC decode (HEIC done, xnu 0210-0214; video open)
 
-- We decode neither (HEIC wallpaper layers are converted to PNG at build time).
-- Yofuness/ios-sunfish: VideoToolbox hardware decode on Venus inside mediaserverd ("vtvenus", 60 fps,
-  bit-exact). coreycusick/ios-guacamole: video plays once the display takes NV12 (`420v`/`420f`) layers.
-  ios-taimen: video plays in Safari. ios-umi: HEIC decodes after IOSurface plane strides (0300) and use counts
-  (0303).
+- **HEIC was:** every image opened with the right size and decoded to zeroes (ImageIO -> CMPhoto ->
+  VideoToolbox's software HEVC decoder, in the app or in mediaserverd). Five IOSurface defects, found with a
+  probe library in SpringBoard that decodes the stock wallpaper layers (`research/roadmap/heic/`):
+  - 0210 (ios-umi 0299, 0300): the limits call answered 0 maxima, and planes reported 0 bytes per row
+    (CoreVideo refused every planar buffer). After it 2 of 6 test images decoded.
+  - 0211 (ios-umi 0302, 0303): child surfaces share the parent's memory; the use-count traps keep the count
+    `IOSurfaceIsInUse` reads (pooled tile buffers were reused while in use: pixels changed between decodes).
+  - 0212: planes report `IOSurfacePlaneExtendedPixelsOn...` (not needed by this path in the end, but real).
+  - 0213 (from ios-umi 0086): `IOSurfaceSetValue` / `CopyValue` / `RemoveValue` and bulk attachments are
+    kept. They were ignored, so mediaserverd never saw the padding of the buffer it decodes into ("Pixel buffer
+    needs to be at least 864x384, but got 856x376 ... 0/0 edge"). After it all images decoded.
+  - 0214 (ios-taimen 0370): planes placed by their creator keep its bytes per row. Rounded up to 64, the last
+    luma rows ran into the chroma plane (green tops on narrow images).
+- **Result:** 16 of 16 wallpaper HEIC files decode, repeat decodes are identical, and a 4 x 4 grid of colour
+  averages matches the same files decoded on a Mac to within 2 levels per channel.
+- **Open:** the wallpaper on the phone still uses the PNG twins (`tools/wallpaper-heic2png.sh`); video
+  playback (Yofuness/ios-sunfish: VideoToolbox on Venus, "vtvenus"; coreycusick/ios-guacamole: the display
+  takes NV12 `420v`/`420f` layers; ios-taimen: video plays in Safari) is not checked yet.
 
 ### Flashlight
 
