@@ -6,7 +6,7 @@ This project ports Apple's open-source XNU kernel (xnu-8796, the iOS 16 generati
 
 > Experimental, not a usable phone OS. Many things are missing or stubbed (see below) and Apple's security model is mostly switched off. It installs into the `userdata` partition and so **erases Android's user data**.
 
-## Status (2026-12-11)
+## Status (2026-12-13)
 
 - Boots from `fastboot boot` to the lock screen in **about 20 seconds**.
 - **GPU acceleration on the Adreno 530**: CoreAnimation's own OpenGL ES renderer runs on Mesa's freedreno driver, through our own kernel GPU driver.
@@ -16,6 +16,7 @@ This project ports Apple's open-source XNU kernel (xnu-8796, the iOS 16 generati
 - **Brightness control and display sleep**: the Control Center / Settings slider, and the screen fades out on lock and back in on wake.
 - **Photos, Music, Podcasts and Health open** (patch 0204: the sandbox stand-in issues the extension tokens that tccd attaches to every privacy grant; before, Photos' assetsd aborted and Music crashed at launch).
 - **Location Services**: apps ask for permission and get a position from Wi-Fi positioning (Weather names the city). No GPS. Needs Bluetooth up (`sailfishbt=1`): without it bluetoothd crash-loops and locationd hangs behind it.
+- **USB link to a computer** (patches 0206, 0208; boot-arg `sweetusb=2`): the phone is a USB Ethernet adapter (CDC ECM, high speed) with its own DHCP server, so macOS and Windows need no setup (computer 192.168.7.1, phone 192.168.7.2). Over it: the kernel log live from the first line (TCP 5141), and remote control (TCP 5144): taps, swipes, keys, a screenshot in under a second, and a restart into the boot loader. `tools/phonectl.py` is the computer side. The link is up about 6 seconds after `fastboot boot`.
 - **Wi-Fi**: the Settings Wi-Fi page lists networks, joins WPA2 networks with a password, forgets and rejoins; iOS gets its address by DHCP and Safari loads pages.
 
 ## What works
@@ -57,7 +58,7 @@ Pixel bootloader (aboot, unlocked)
               -> dyld + shared cache -> launchd -> daemons -> backboardd (+ sweetgl.dylib) + SpringBoard
 ```
 
-There is no serial console. The kernel log goes to a persistent 4 MiB ring at the end of `userdata` and to the RAM console (pstore) that survives a warm reset; both are read from TWRP (`tools/sweet-log-pull.sh`).
+There is no serial console. The kernel log goes to a persistent 4 MiB ring at the end of `userdata` and to the RAM console (pstore) that survives a warm reset; both are read from TWRP (`tools/sweet-log-pull.sh`). With `sweetusb=2` the same log also streams over the USB cable while the phone runs (`tools/phonectl.py log`).
 
 ## How to do it yourself
 
@@ -88,7 +89,7 @@ Host tools besides Xcode 15.4 (unpacked at `research/xcode15/Xcode.app`; it runs
    with the boot-args in use:
 
    ```
-   debug=0xc serial=3 cpus=4 keepsyms=1 -noprogress sweetusb=0 rd=ufsroot0 unentitled_ios_sim_launch=1
+   debug=0xc serial=3 cpus=4 keepsyms=1 -noprogress sweetusb=2 rd=ufsroot0 unentitled_ios_sim_launch=1
    ignition_level=1 wdt_test=no_user_checkin ufsrw=1 rootrw=1 launchd_unsecure_cache=1 wdt=-1
    sweetfb_noconsole=1 sweetsample=- sweetnull=backboardd cs_enforcement_disable=1 sweetprof=-
    sweetgpu=8 sweetgpuclk=600 sweetddr=1804 sweetenv=backboardd:DYLD_INSERT_LIBRARIES=/usr/lib/sweetgl.dylib
@@ -97,7 +98,7 @@ Host tools besides Xcode 15.4 (unpacked at `research/xcode15/Xcode.app`; it runs
 
    Optional: `sweetiboost=1824 sweetiboostpwr=1478` (CPU clocks up while the UI moves: about 57–58 frames/s instead of 56–58, at the price of heat; 15–20 s of continuous animation can reach 85 °C, where the boost ends until the SoC has cooled). Boot-args are limited to 608 bytes; longer command lines are cut off silently. Join a network from Settings (or add `sailfishssid=` / `sailfishpsk=` to join at boot).
 
-5. **Logs:** boot TWRP (`fastboot boot twrp.img`), then `tools/sweet-log-pull.sh OUT.txt`.
+5. **Logs and control:** with `sweetusb=2` and the phone on a USB cable: `tools/phonectl.py wait`, then `tools/phonectl.py log OUT.txt` (kernel log from boot on, live), `tools/phonectl.py shot OUT.png`, `tap X Y`, `swipe`, `home`, and `tools/phonectl.py fastboot` to get back to the boot loader for the next image. Coordinates are 750 x 1334, as in the bench scripts. After a hang or panic the log is still in the ring: boot TWRP (`fastboot boot twrp.img`), then `tools/sweet-log-pull.sh OUT.txt`.
 
 ## Repository layout
 
@@ -109,6 +110,7 @@ Host tools besides Xcode 15.4 (unpacked at `research/xcode15/Xcode.app`; it runs
 | `tools/sweetgl/` | `sweetgl.dylib`: Mesa freedreno + libdrm/msm emulation over the kernel GPU driver + the EAGL shim for CoreAnimation (Mesa itself is fetched and built by `mesa-setup.sh`) |
 | `tools/sweet-trace/` | Performance tooling for the tracer in the kernel (see below): `dump-pull.py` fetches traces and screenshots from the phone, `trace.py` / `swipes.py` / `events.py` analyse them, `bench/std.txt` is the standard touch script |
 | `tools/gpu-shaders/`, `tools/ir3asm/` | Hand-written Adreno compute shaders used by the kernel (frame scaling, self-tests) and their assembler |
+| `tools/phonectl.py` | Computer side of the USB link: live kernel log, taps, swipes, keys, screenshots, restart into the boot loader |
 | `tools/mkiosroot*.sh`, `tools/sweet-root-tweaks.py` | iOS root image builder and the userland changes it needs |
 
 ## Notable kernel pieces
@@ -118,6 +120,7 @@ Host tools besides Xcode 15.4 (unpacked at `research/xcode15/Xcode.app`; it runs
 - `bsd/dev/sweet_rpm.c`: talks to the RPM like Linux (GLINK, smd-rpm) for regulators, clocks, DDR and the memory rail.
 - `bsd/dev/sailfish_wlan.c`, `iokit/Kernel/arm/SailfishWLAN.cpp`: the QCA6174 Wi-Fi driver and its Apple80211 / IONetworking face for wifid and configd (Apple's IONetworkingFamily is staged into the kernel by `xnu/patches/0175-stage-ionetworking.sh`).
 - `bsd/dev/sweet_ufs.c`, `sweet_keys.c`, `sweet_touch.c`, `sweet_perf.c`: storage, buttons, touch, CPU clocks.
+- `bsd/dev/sweet_usb.c`: the DWC3 controller as a USB Ethernet device (polled, no interrupt), a DHCP server for the computer's end, the kernel log over TCP and the remote-control service.
 - `bsd/dev/sweet_sample.c`, `osfmk/arm64/sleh.c`: a tracer (1 kHz samples with user stacks on all CPUs, context switches, frame / touch / GPU submit events) and a scripted touch benchmark, for finding where frame time goes.
 
 ## Measuring frame rate

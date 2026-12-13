@@ -1,0 +1,62 @@
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+index 9b9843a..09556b0 100644
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -2399,18 +2399,38 @@ gpu_thread(void *arg, wait_result_t result)
+ 	uint8_t s2[7] = {0};
+ 	static const uint8_t s2regs[7] = {0x04, 0x05, 0x08, 0x40, 0x41, 0x45, 0x46};
+ 	bool s2ok = false;
+-	/* the first answers can be partial (0160d: type 00): read again a few times */
+-	for (int attempt = 0; attempt < 10 && !(s2ok && s2[0] == 0x1c); attempt++) {
++	/*
++	 * The first answers can be partial (0160d: type 00; boot usb2: type 1c but subtype 00, status 81,
++	 * vset 5d, en 80, and the bring-up stopped, leaving the software renderer): read again until the
++	 * type and subtype are a regulator's and two reads in a row agree.
++	 */
++	uint8_t prev[7] = {0};
++	int attempt;
++	bool settled = false;
++	for (attempt = 0; attempt < 30 && !settled; attempt++) {
+ 		if (attempt > 0) {
+-			gpu_sleep(1);
++			/* a confirming read follows at once; after an implausible one, wait as before */
++			if (s2ok && s2[0] == 0x1c && (s2[1] == 8 || s2[1] == 9)) {
++				delay(2000);
++			} else {
++				gpu_sleep(1);
++			}
+ 		}
++		memcpy(prev, s2, sizeof(prev));
+ 		s2ok = true;
+ 		for (int i = 0; i < 7; i++) {
+ 			s2ok = s2ok && sweet_pmic_read(GFX_S2, s2regs[i], &s2[i]);
+ 		}
++		if (attempt > 0 && (!s2ok || memcmp(prev, s2, sizeof(prev)) != 0)) {
++			printf("SWEET GPU: S2 read %d: %02x %02x %02x %02x %02x %02x %02x -> %02x %02x %02x %02x %02x %02x %02x%s\n",
++			    attempt, prev[0], prev[1], prev[2], prev[3], prev[4], prev[5], prev[6],
++			    s2[0], s2[1], s2[2], s2[3], s2[4], s2[5], s2[6], s2ok ? "" : " (failed)");
++		}
++		settled = attempt > 0 && s2ok && s2[0] == 0x1c && (s2[1] == 8 || s2[1] == 9) &&
++		    memcmp(prev, s2, sizeof(prev)) == 0;
+ 	}
+-	printf("SWEET GPU: S2 %s type %02x subtype %02x status %02x range %02x vset %02x (%u) mode %02x en %02x; mem-acc %08x\n",
+-	    s2ok ? "ok" : "UNREADABLE", s2[0], s2[1], s2[2], s2[3], s2[4], s2[4], s2[5], s2[6],
++	printf("SWEET GPU: S2 %s type %02x subtype %02x status %02x range %02x vset %02x (%u) mode %02x en %02x (%d reads); mem-acc %08x\n",
++	    s2ok ? "ok" : "UNREADABLE", s2[0], s2[1], s2[2], s2[3], s2[4], s2[4], s2[5], s2[6], attempt,
+ 	    rd(memacc, 4));
+ 	dump(mm, gcc, gcc46, "at boot:");
+ 	gpu_wait(11);
+@@ -2437,7 +2457,12 @@ gpu_thread(void *arg, wait_result_t result)
+ 			return;
+ 		}
+ 	} else {
+-		printf("SWEET GPU: S2 already on (vset %u), left as is\n", s2[4]);
++		/* still on from the session before a warm reboot (boot usb3: vset 93, 545 mV): our voltage */
++		uint8_t vset = (uint8_t)((745 - (s2[1] == 9 ? 80 : 0)) / 5), v = 0;
++		bool ok = sweet_pmic_write(GFX_S2, 0x41, vset);
++		delay(1000);
++		(void)sweet_pmic_read(GFX_S2, 0x41, &v);
++		printf("SWEET GPU: S2 already on (vset %u), set to %u: %s, reads %u\n", s2[4], vset, ok ? "ok" : "FAILED", v);
+ 	}
+ 	gpu_wait(11);
+ 

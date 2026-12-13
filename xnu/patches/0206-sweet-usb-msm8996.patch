@@ -1,0 +1,1137 @@
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+index 9c42e45..62b85eb 100644
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -9,8 +9,14 @@
+  * in after `fastboot boot`. It never writes a register, and it touches the
+  * DWC3 / PHY register blocks only when the GCC status registers say their
+  * power domain and clocks are on (an access to a gated block would hang).
++ *
++ * taimen (MSM8998, 0297): the same DWC3 + QUSB2 v2 pair at other addresses (DT ssusb@a800000,
++ * qusb@c012000; QSCRATCH at core + 0xf8800 as on sweet), GCC offsets from the downstream
++ * msm-clocks-hwio-8998.h (USB30 master/sleep/mock-utmi 0x0f008/0x0f00c/0x0f010, cfg-noc 0x05018,
++ * aggre1 0x82024) and mainline gcc-msm8998.c (usb_30_gdsc 0xf004, ahb2phy 0x6a004). ABL's
++ * fastboot leaves it up in device mode here too.
+  */
+-#if defined(ARM64_BOARD_CONFIG_SWEET)
++#if defined(ARM64_BOARD_CONFIG_SWEET) || defined(ARM64_BOARD_CONFIG_TAIMEN)
+ #include <sys/param.h>
+ #include <sys/systm.h>
+ #include <kern/clock.h>
+@@ -37,30 +43,52 @@
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ void sweet_usb_probe(void);
+ static void sweet_usb_gadget_start(vm_offset_t dwc);
++static int ud_ncm;                              /* defined with the descriptors (0298) */
++static int ud_dhcp;                             /* defined with the DHCP server (0302) */
++static bool ud_ss;                              /* 0300: run at SuperSpeed, as ABL left the port */
++static bool ud_conn_ss;                         /* the host connected at SuperSpeed */
+ extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
+ 
+-#define GCC_PA                  0x00100000
++#define GCC_PA                  0x00300000      /* Pixel 1: MSM8996 GCC */
+ #define GCC_SIZE                0x00090000
+ #define GCC_USB30_PRIM_GDSCR    0x0f004         /* bit 31: power on */
+ #define CBCR_CLK_OFF            (1u << 31)
+ 
++/* order matters: [0] master, [3] cfg-noc-axi and [5] ahb2phy gate the register accesses below */
+ static const struct {
+ 	const char *name;
+ 	uint32_t    off;
+ } usb_cbcr[] = {
+-	{ "master", 0x0f010 },
+-	{ "sleep", 0x0f014 },
+-	{ "utmi", 0x0f018 },
+-	{ "cfg-noc-axi", 0x0502c },
+-	{ "aggre-axi", 0x8201c },
++#if defined(ARM64_BOARD_CONFIG_TAIMEN)
++	{ "master", 0x0f008 },
++	{ "sleep", 0x0f00c },
++	{ "utmi", 0x0f010 },
++	{ "cfg-noc-axi", 0x05018 },
++	{ "aggre-axi", 0x82024 },
++	{ "ahb2phy", 0x6a004 },
++	{ "clkref", 0x88008 },                  /* USB3_CLKREF_EN: an enable bit, not a CBCR */
++#else
++	/* Pixel 1 (MSM8996, mainline gcc-msm8996.c): usb30 master / sleep / mock-utmi, sys_noc_usb3_axi,
++	 * aggre2_usb3_axi, usb_phy_cfg_ahb2phy, rx1_usb2_clkref (an enable bit, not a CBCR) */
++	{ "master", 0x0f008 },
++	{ "sleep", 0x0f00c },
++	{ "utmi", 0x0f010 },
++	{ "cfg-noc-axi", 0x03008 },
++	{ "aggre-axi", 0x83018 },
+ 	{ "ahb2phy", 0x6a004 },
+-	{ "clkref", 0x8c010 },
++	{ "clkref", 0x88018 },
++#endif
+ };
+ 
+-#define DWC3_PA                 0x0a600000
++#if defined(ARM64_BOARD_CONFIG_TAIMEN)
++#define DWC3_PA                 0x0a800000
++#define QUSB2_PA                0x0c012000
++#else
++#define DWC3_PA                 0x06a00000      /* Pixel 1: DT ssusb@6a00000 */
++#define QUSB2_PA                0x07411000      /* DT qusb@7411000 (QUSB2 v1) */
++#endif
+ #define DWC3_SIZE               0x0000d000
+-#define QUSB2_PA                0x088e2000
+-#define QUSB2_SIZE              0x00000400
++#define QUSB2_SIZE              0x00000400      /* one page is mapped either way */
+ 
+ static uint32_t
+ usb_rd(vm_offset_t base, uint32_t off)
+@@ -79,6 +107,8 @@ sweet_usb_probe(void)
+ 
+ 	/* sweetusb=0 off, 1 (default) report state only, 2 also start the USB device */
+ 	PE_parse_boot_argn("sweetusb", &enabled, sizeof(enabled));
++	PE_parse_boot_argn("sweetusbncm", &ud_ncm, sizeof(ud_ncm));
++	PE_parse_boot_argn("sweetusbdhcp", &ud_dhcp, sizeof(ud_dhcp));
+ 	if (!enabled) {
+ 		return;
+ 	}
+@@ -96,6 +126,26 @@ sweet_usb_probe(void)
+ 	}
+ 	/* DWC3 registers need the GDSC, the master clock and the config-NoC path. */
+ 	clocks_on = (gdscr & (1u << 31)) && !(cbcr[0] & CBCR_CLK_OFF) && !(cbcr[3] & CBCR_CLK_OFF);
++#if !defined(ARM64_BOARD_CONFIG_TAIMEN)
++	/*
++	 * Pixel 1, boot usb1: sys_noc_usb3_axi (0x3008) read 0xaaaaaaaa, not a CBCR value, while Linux
++	 * (TWRP, debugfs clk print) shows 0x00000001 there; rx1_usb2_clkref reads off under Linux too
++	 * (single-ended reference). So only the GDSC and the master clock gate the access here; the
++	 * branch is switched on and its neighbours printed.
++	 */
++	if (cbcr[3] & CBCR_CLK_OFF) {
++		uint32_t before[4];
++		for (unsigned i = 0; i < 4; i++) {
++			before[i] = usb_rd(gcc, 0x3000 + 4 * i);
++		}
++		*(volatile uint32_t *)(gcc + usb_cbcr[3].off) = 1;
++		__asm__ volatile ("dsb sy" ::: "memory");
++		delay(100);
++		printf("SWEET USB: GCC 0x3000: %08x %08x %08x %08x; 0x3008 after enable 0x%08x\n",
++		    before[0], before[1], before[2], before[3], usb_rd(gcc, usb_cbcr[3].off));
++	}
++	clocks_on = (gdscr & (1u << 31)) && !(cbcr[0] & CBCR_CLK_OFF);
++#endif
+ 	if (!clocks_on) {
+ 		printf("SWEET USB: controller unpowered or unclocked; DWC3 not read\n");
+ 		return;
+@@ -113,9 +163,11 @@ sweet_usb_probe(void)
+ 	printf("SWEET USB: DWC3 GEVNTADR 0x%08x%08x GEVNTSIZ 0x%08x GEVNTCOUNT 0x%08x GHWPARAMS0 0x%08x\n",
+ 	    usb_rd(dwc, 0xc404), usb_rd(dwc, 0xc400), usb_rd(dwc, 0xc408), usb_rd(dwc, 0xc40c),
+ 	    usb_rd(dwc, 0xc140));
++#if defined(ARM64_BOARD_CONFIG_TAIMEN)
+ 	if (enabled >= 2) {
+ 		sweet_usb_gadget_start(dwc);
+ 	}
++#endif
+ 	if (cbcr[5] & CBCR_CLK_OFF) {
+ 		printf("SWEET USB: ahb2phy clock off; QUSB2 PHY not read\n");
+ 		return;
+@@ -124,11 +176,21 @@ sweet_usb_probe(void)
+ 	if (phy == 0) {
+ 		return;
+ 	}
++#if defined(ARM64_BOARD_CONFIG_TAIMEN)
+ 	/* DT qcom,qusb-phy-reg-offset order (Linux phy-msm-qusb-v2.c): PORT_TUNE1 0x240,
+ 	 * PLL_COMMON_STATUS_ONE 0x1a0, PWR_CTRL1 0x210, INTR_CTRL 0x230,
+ 	 * PLL_CORE_INPUT_OVERRIDE 0x0a8, TEST1 0x254. */
+ 	printf("SWEET USB: QUSB2 PLL_STATUS 0x%08x PWR_CTRL1 0x%08x PORT_TUNE1 0x%08x TEST1 0x%08x\n",
+ 	    usb_rd(phy, 0x1a0), usb_rd(phy, 0x210), usb_rd(phy, 0x240), usb_rd(phy, 0x254));
++#else
++	/* QUSB2 v1 (Linux phy-qcom-qusb2.c msm8996 layout): PLL_STATUS 0x38, PORT_POWERDOWN 0xb4,
++	 * PORT_TUNE1 0x80, PORT_TEST2 0x9c; the block is 0x180 long */
++	printf("SWEET USB: QUSB2 PLL_STATUS 0x%08x PORT_POWERDOWN 0x%08x PORT_TUNE1 0x%08x PORT_TEST2 0x%08x\n",
++	    usb_rd(phy, 0x38), usb_rd(phy, 0xb4), usb_rd(phy, 0x80), usb_rd(phy, 0x9c));
++	if (enabled >= 2) {
++		sweet_usb_gadget_start(dwc);
++	}
++#endif
+ }
+ 
+ /*
+@@ -164,7 +226,7 @@ sweet_usb_probe(void)
+  * session; Linux dwc3-qcom forces that in software when the charger
+  * reports a cable (dwc3_qcom_vbus_override_enable).
+  */
+-#define QSCRATCH_PA             0x0a6f8800
++#define QSCRATCH_PA             (DWC3_PA + 0xf8800)
+ #define QSCRATCH_HS_PHY_CTRL    0x10
+ #define   UTMI_OTG_VBUS_VALID   (1u << 20)
+ #define   SW_SESSVLD_SEL        (1u << 28)
+@@ -178,7 +240,9 @@ sweet_usb_probe(void)
+ #define DEPCMD_SETEPCONFIG      1
+ #define DEPCMD_SETTRANSFRESOURCE 2
+ #define DEPCMD_SETSTALL         4
++#define DEPCMD_CLEARSTALL       5
+ #define DEPCMD_STARTTRANSFER    6
++#define DEPCMD_ENDTRANSFER      8
+ #define DEPCMD_DEPSTARTCFG      9
+ #define DEPCMD_CMDACT           (1u << 10)
+ 
+@@ -263,6 +327,9 @@ ud_sleep_ms(unsigned ms)
+ 	thread_block(THREAD_CONTINUE_NULL);
+ }
+ 
++/* transfer resource index of the transfer started on a physical endpoint; 0 when it is idle */
++static uint8_t ud_res[8];
++
+ static int
+ ud_epcmd(unsigned ep, uint32_t cmd, uint32_t p0, uint32_t p1, uint32_t p2)
+ {
+@@ -270,7 +337,8 @@ ud_epcmd(unsigned ep, uint32_t cmd, uint32_t p0, uint32_t p1, uint32_t p2)
+ 	dwc_wr(DEPCMDPAR1(ep), p1);
+ 	dwc_wr(DEPCMDPAR2(ep), p2);
+ 	dwc_wr(DEPCMD(ep), cmd | DEPCMD_CMDACT);
+-	for (int i = 0; i < 1000; i++) {
++	/* 50 ms (Linux allows 5): boot 129's first SETEPCONFIG on taimen did not finish in 1 */
++	for (int i = 0; i < 50000; i++) {
+ 		uint32_t v = dwc_rd(DEPCMD(ep));
+ 		if (!(v & DEPCMD_CMDACT)) {
+ 			uint32_t status = (v >> 12) & 0xf;
+@@ -282,7 +350,8 @@ ud_epcmd(unsigned ep, uint32_t cmd, uint32_t p0, uint32_t p1, uint32_t p2)
+ 		}
+ 		delay(1);
+ 	}
+-	printf("SWEET USB: ep%u cmd 0x%x timeout\n", ep, cmd & 0xf);
++	printf("SWEET USB: ep%u cmd 0x%x timeout (DEPCMD 0x%08x GUSB3PIPECTL 0x%08x GUSB2PHYCFG 0x%08x DSTS 0x%08x)\n",
++	    ep, cmd & 0xf, dwc_rd(DEPCMD(ep)), dwc_rd(0xc2c0), dwc_rd(0xc200), dwc_rd(DSTS));
+ 	return -1;
+ }
+ 
+@@ -302,7 +371,20 @@ ud_start_trb(unsigned ep, uint32_t trb, uint32_t buf, uint32_t len, uint32_t ctl
+ 		ud_sync(buf, len);
+ 	}
+ 	uint64_t tpa = ud.dma_pa + trb;
+-	ud_epcmd(ep, DEPCMD_STARTTRANSFER, (uint32_t)(tpa >> 32), (uint32_t)tpa, 0);
++	if (ud_epcmd(ep, DEPCMD_STARTTRANSFER, (uint32_t)(tpa >> 32), (uint32_t)tpa, 0) == 0 && ep < 8) {
++		ud_res[ep] = (uint8_t)((dwc_rd(DEPCMD(ep)) >> 16) & 0x7f);
++	}
++}
++
++/* End a started transfer (Linux dwc3_stop_active_transfer; this core, 2.70a, wants 100 us after). */
++static void
++ud_end_transfer(unsigned ep)
++{
++	if (ep < 8 && ud_res[ep] != 0) {
++		ud_epcmd(ep, DEPCMD_ENDTRANSFER | (1u << 11) | ((uint32_t)ud_res[ep] << 16), 0, 0, 0);
++		ud_res[ep] = 0;
++		delay(100);
++	}
+ }
+ 
+ static void
+@@ -346,6 +428,62 @@ static const uint8_t ud_cfg_desc[80] = {
+ 	7, 5, 0x81, 0x02, 0x00, 0x02, 0,                /* ep 0x81 bulk IN, 512 */
+ 	7, 5, 0x01, 0x02, 0x00, 0x02, 0,                /* ep 0x01 bulk OUT, 512 */
+ };
++/*
++ * 0298: the same function as CDC-NCM (class 0x02/0x0d), which Windows 10/11 drive with their
++ * built-in UsbNcm (they have no ECM driver), as do Linux (cdc_ncm) and macOS. NCM functional
++ * descriptor 1.00, no optional requests; the data interface speaks protocol 0x01 (NTB). Frames go
++ * one per NTB16 both ways (wNtbOutMaxDatagrams 1). Boot-arg sweetusbncm=0 keeps ECM; the default
++ * is NCM on taimen, ECM on sweet.
++ */
++static const uint8_t ud_cfg_desc_ncm[86] = {
++	9, 2, 86, 0, 2, 1, 0, 0x80, 250,                /* config: 2 interfaces, 500 mA */
++	9, 4, 0, 0, 1, 0x02, 0x0d, 0x00, 0,             /* comm interface 0: CDC NCM, 1 endpoint */
++	5, 0x24, 0x00, 0x10, 0x01,                      /* header, CDC 1.10 */
++	5, 0x24, 0x06, 0, 1,                            /* union: control 0, data 1 */
++	13, 0x24, 0x0f, 4, 0, 0, 0, 0, 0xea, 0x05, 0, 0, 0, /* ethernet: MAC string 4, max segment 1514 */
++	6, 0x24, 0x1a, 0x00, 0x01, 0x00,                /* NCM 1.00, no optional capabilities */
++	7, 5, 0x82, 0x03, 16, 0, 9,                     /* ep 0x82 interrupt IN, 16 bytes */
++	9, 4, 1, 0, 0, 0x0a, 0x00, 0x01, 0,             /* data interface 1 alt 0: no endpoints */
++	9, 4, 1, 1, 2, 0x0a, 0x00, 0x01, 0,             /* data interface 1 alt 1: NTB, two bulk endpoints */
++	7, 5, 0x81, 0x02, 0x00, 0x02, 0,                /* ep 0x81 bulk IN, 512 */
++	7, 5, 0x01, 0x02, 0x00, 0x02, 0,                /* ep 0x01 bulk OUT, 512 */
++};
++/*
++ * 0300: at SuperSpeed (taimen: ABL drives this port over the USB3 PHY and leaves the QUSB2 PHY
++ * powered down, PWR_CTRL1 0x23, so high speed has no UTMI clock: boots 129/131 timed out on the
++ * first endpoint command). USB 3.0 device descriptor (ep0 2^9), a BOS (USB 2.0 extension + the
++ * SuperSpeed capability), and the NCM configuration with 1024-byte bulk endpoints, each endpoint
++ * followed by its SuperSpeed companion.
++ */
++static const uint8_t ud_bos_desc[22] = {
++	5, 0x0f, 22, 0, 2,                              /* BOS: 2 capabilities */
++	7, 0x10, 0x02, 0x02, 0, 0, 0,                   /* USB 2.0 extension: LPM */
++	10, 0x10, 0x03, 0x00, 0x0e, 0x00, 0x01, 0x0a, 0xff, 0x07, /* SuperSpeed: FS/HS/SS, U1 10 us, U2 2047 us */
++};
++static const uint8_t ud_cfg_desc_ncm_ss[104] = {
++	9, 2, 104, 0, 2, 1, 0, 0x80, 112,               /* config: 2 interfaces, 896 mA (8 mA units) */
++	9, 4, 0, 0, 1, 0x02, 0x0d, 0x00, 0,             /* comm interface 0: CDC NCM, 1 endpoint */
++	5, 0x24, 0x00, 0x10, 0x01,                      /* header, CDC 1.10 */
++	5, 0x24, 0x06, 0, 1,                            /* union: control 0, data 1 */
++	13, 0x24, 0x0f, 4, 0, 0, 0, 0, 0xea, 0x05, 0, 0, 0, /* ethernet: MAC string 4, max segment 1514 */
++	6, 0x24, 0x1a, 0x00, 0x01, 0x00,                /* NCM 1.00 */
++	7, 5, 0x82, 0x03, 16, 0, 9,                     /* ep 0x82 interrupt IN, 16 bytes */
++	6, 0x30, 0, 0, 16, 0,                           /*   companion: no burst, 16 bytes per interval */
++	9, 4, 1, 0, 0, 0x0a, 0x00, 0x01, 0,             /* data interface 1 alt 0 */
++	9, 4, 1, 1, 2, 0x0a, 0x00, 0x01, 0,             /* data interface 1 alt 1: NTB */
++	7, 5, 0x81, 0x02, 0x00, 0x04, 0,                /* ep 0x81 bulk IN, 1024 */
++	6, 0x30, 0, 0, 0, 0,                            /*   companion */
++	7, 5, 0x01, 0x02, 0x00, 0x04, 0,                /* ep 0x01 bulk OUT, 1024 */
++	6, 0x30, 0, 0, 0, 0,                            /*   companion */
++};
++
++#if defined(ARM64_BOARD_CONFIG_TAIMEN)
++static int ud_ncm = 1;
++#else
++static int ud_ncm = 0;
++#endif
++#define NCM_NTB_MAX     0x800                   /* dwNtbIn/OutMaxSize: one frame buffer */
++
+ /* The host side's MAC (ECM iMACAddress); the phone's own is ..:02 */
+ static const char *const ud_strings[] = {
+ 	NULL, "ios-sweet", "Sweet iOS (USB Ethernet)", "0001", "02005E77EE01",
+@@ -388,17 +526,60 @@ ud_notify_connected(void)
+ 	ud_start_trb(EP_INT, UD_TRB_INT, UD_NOTIFY, 8, TRBCTL_NORMAL);
+ }
+ 
+-/* SET_CONFIGURATION(1): bulk IN/OUT and the interrupt endpoint. */
++/*
++ * Bus reset, disconnect or a second SET_CONFIGURATION: the data endpoints' transfers end and the
++ * endpoints are set up again by the next SET_CONFIGURATION, which also resets their data toggles.
++ * Boot usb3: macOS reset the bus 1.3 s after its first enumeration (a DHCP OFFER had already gone
++ * out); the endpoints kept their old state, the NETWORK_CONNECTION notification never reached the
++ * host again, its interface stayed inactive and it cleared a halt on 0x82 over and over.
++ */
+ static void
+-ud_configure(void)
++ud_unconfigure(void)
+ {
+-	if (ud.configured) {
++	if (!ud.configured) {
+ 		return;
+ 	}
++	lck_mtx_lock(ud.lock);
++	ud.configured = false;
++	lck_mtx_unlock(ud.lock);
++	ud_end_transfer(EP_RX);
++	ud_end_transfer(EP_TX);
++	ud_end_transfer(EP_INT);
++	lck_mtx_lock(ud.lock);
++	ud.tx_busy = false;
++	lck_mtx_unlock(ud.lock);
++	ud.data_alt = 0;
++}
++
++/* CLEAR_FEATURE(ENDPOINT_HALT): the endpoint restarts with data toggle 0 and its transfer again. */
++static void
++ud_clear_halt(unsigned ep)
++{
++	ud_end_transfer(ep);
++	ud_epcmd(ep, DEPCMD_CLEARSTALL, 0, 0, 0);
++	if (ep == EP_RX) {
++		ud_rx_arm();
++	} else if (ep == EP_TX) {
++		lck_mtx_lock(ud.lock);
++		ud.tx_busy = false;
++		ud_tx_kick_locked();
++		lck_mtx_unlock(ud.lock);
++	} else if (ep == EP_INT && ud.data_alt == 1) {
++		ud_notify_connected();
++	}
++}
++
++/* SET_CONFIGURATION(1): bulk IN/OUT and the interrupt endpoint. */
++static void
++ud_configure(void)
++{
++	ud_unconfigure();
+ 	if (ud_epcmd(0, DEPCMD_DEPSTARTCFG | (2u << 16), 0, 0, 0) ||
+-	    ud_epcmd(EP_RX, DEPCMD_SETEPCONFIG, (2u << 1) | (512u << 3), (1u << 8) | ((uint32_t)EP_RX << 25), 0) ||
++	    ud_epcmd(EP_RX, DEPCMD_SETEPCONFIG, (2u << 1) | ((ud_conn_ss ? 1024u : 512u) << 3),
++	    (1u << 8) | ((uint32_t)EP_RX << 25), 0) ||
+ 	    ud_epcmd(EP_RX, DEPCMD_SETTRANSFRESOURCE, 1, 0, 0) ||
+-	    ud_epcmd(EP_TX, DEPCMD_SETEPCONFIG, (2u << 1) | (512u << 3) | (1u << 17), (1u << 8) | ((uint32_t)EP_TX << 25), 0) ||
++	    ud_epcmd(EP_TX, DEPCMD_SETEPCONFIG, (2u << 1) | ((ud_conn_ss ? 1024u : 512u) << 3) | (1u << 17),
++	    (1u << 8) | ((uint32_t)EP_TX << 25), 0) ||
+ 	    ud_epcmd(EP_TX, DEPCMD_SETTRANSFRESOURCE, 1, 0, 0) ||
+ 	    ud_epcmd(EP_INT, DEPCMD_SETEPCONFIG, (3u << 1) | (16u << 3) | (2u << 17),
+ 	    (1u << 8) | (8u << 16) | ((uint32_t)EP_INT << 25), 0) ||
+@@ -409,7 +590,7 @@ ud_configure(void)
+ 	dwc_wr(DALEPENA, dwc_rd(DALEPENA) | (1u << EP_RX) | (1u << EP_TX) | (1u << EP_INT));
+ 	ud.configured = true;
+ 	ud_rx_arm();
+-	printf("SWEET USB: ECM endpoints configured\n");
++	printf("SWEET USB: %s endpoints configured\n", ud_ncm ? "NCM" : "ECM");
+ }
+ 
+ static void
+@@ -426,14 +607,50 @@ ud_setup(void)
+ 
+ 	printf("SWEET USB: setup %02x %02x %04x %04x len %u\n", type, req, value, index, length);
+ 	ud.data_in = (type & 0x80) != 0;
+-	if ((type & 0x60) == 0x20) {    /* class request (e.g. SET_ETHERNET_PACKET_FILTER) */
+-		ok = (length == 0);
++	if ((type & 0x60) == 0x20 && ud_ncm && (type & 0x80) && req == 0x80) {   /* GET_NTB_PARAMETERS */
++		static const uint16_t w[14] = {
++			0x1c, 0x0001,                           /* wLength, bmNtbFormatsSupported: NTB16 */
++			NCM_NTB_MAX, 0,                         /* dwNtbInMaxSize */
++			4, 0, 4, 0,                             /* wNdpInDivisor, PayloadRemainder, Alignment, reserved */
++			NCM_NTB_MAX, 0,                         /* dwNtbOutMaxSize */
++			4, 0, 4, 1,                             /* wNdpOut..., wNtbOutMaxDatagrams 1 */
++		};
++		memcpy(data, w, sizeof(w));
++		n = sizeof(w);
++	} else if ((type & 0x60) == 0x20 && ud_ncm && (type & 0x80) && req == 0x83) {    /* GET_NTB_FORMAT */
++		data[0] = 0; data[1] = 0; n = 2;        /* NTB16 */
++	} else if ((type & 0x60) == 0x20 && ud_ncm && (type & 0x80) && req == 0x85) {    /* GET_NTB_INPUT_SIZE */
++		data[0] = NCM_NTB_MAX & 0xff; data[1] = NCM_NTB_MAX >> 8; data[2] = 0; data[3] = 0; n = 4;
++	} else if ((type & 0x60) == 0x20) {    /* class request (SET_ETHERNET_PACKET_FILTER, SET_NTB_*) */
++		ok = (type & 0x80) == 0;        /* setters accepted, their data stage read and ignored */
+ 	} else if ((type & 0x60) != 0) {
+ 		ok = false;
+ 	} else if (req == 6) {          /* GET_DESCRIPTOR */
+ 		switch (value >> 8) {
+-		case 1: memcpy(data, ud_dev_desc, sizeof(ud_dev_desc)); n = sizeof(ud_dev_desc); break;
+-		case 2: memcpy(data, ud_cfg_desc, sizeof(ud_cfg_desc)); n = sizeof(ud_cfg_desc); break;
++		case 1:
++			memcpy(data, ud_dev_desc, sizeof(ud_dev_desc));
++			n = sizeof(ud_dev_desc);
++			if (ud_conn_ss) {
++				data[2] = 0x00; data[3] = 0x03;         /* bcdUSB 3.00 */
++				data[7] = 9;                            /* ep0: 2^9 = 512 */
++			}
++			break;
++		case 15:                        /* BOS */
++			memcpy(data, ud_bos_desc, sizeof(ud_bos_desc));
++			n = sizeof(ud_bos_desc);
++			break;
++		case 2:
++			if (ud_ncm && ud_conn_ss) {
++				memcpy(data, ud_cfg_desc_ncm_ss, sizeof(ud_cfg_desc_ncm_ss));
++				n = sizeof(ud_cfg_desc_ncm_ss);
++			} else if (ud_ncm) {
++				memcpy(data, ud_cfg_desc_ncm, sizeof(ud_cfg_desc_ncm));
++				n = sizeof(ud_cfg_desc_ncm);
++			} else {
++				memcpy(data, ud_cfg_desc, sizeof(ud_cfg_desc));
++				n = sizeof(ud_cfg_desc);
++			}
++			break;
+ 		case 3: n = ud_string(value & 0xff, data); ok = n != 0; break;
+ 		default: ok = false; break;
+ 		}
+@@ -459,7 +676,13 @@ ud_setup(void)
+ 		}
+ 	} else if (req == 10) {         /* GET_INTERFACE */
+ 		data[0] = index == 1 ? ud.data_alt : 0; n = 1;
+-	} else if (req == 1 || req == 3) { /* CLEAR/SET_FEATURE (halt, remote wakeup) */
++	} else if (req == 0x30 || req == 0x31) { /* SET_SEL (data read and ignored), SET_ISOCH_DELAY */
++	} else if (req == 1 && (type & 0x1f) == 2 && value == 0 && ud.configured) { /* CLEAR_FEATURE(ENDPOINT_HALT) */
++		unsigned pe = index == 0x01 ? EP_RX : index == 0x81 ? EP_TX : index == 0x82 ? EP_INT : 0;
++		if (pe != 0) {
++			ud_clear_halt(pe);
++		}
++	} else if (req == 1 || req == 3) { /* CLEAR/SET_FEATURE (remote wakeup, U1/U2) */
+ 	} else {
+ 		ok = false;
+ 	}
+@@ -478,7 +701,7 @@ ud_setup(void)
+ 		}
+ 		ud_start(1, UD_DATA, n, TRBCTL_DATA);
+ 	} else {
+-		ud_start(0, UD_DATA, 64, TRBCTL_DATA);  /* OUT data is not used here */
++		ud_start(0, UD_DATA, ud_conn_ss ? 512 : 64, TRBCTL_DATA);  /* OUT data is not used here */
+ 	}
+ }
+ 
+@@ -490,6 +713,133 @@ ud_rx_arm(void)
+ 	ud_start_trb(EP_RX, UD_TRB_RX, UD_RX, UD_FRAME_MAX, TRBCTL_NORMAL);
+ }
+ 
++/*
++ * 0302: a DHCP server for the PC end of the link. Windows gives the NCM adapter no static address
++ * without admin rights and falls back to 169.254.x.x, where 192.168.7.1 (the live log) does not
++ * exist. DISCOVER and REQUEST from the PC (UDP 68 -> 67) are answered here with an OFFER / ACK of
++ * 192.168.7.1/24 from 192.168.7.2, with no router and no DNS, so the PC keeps its own internet.
++ * The reply is broadcast (the PC has no address yet). Boot-arg sweetusbdhcp=0 disables it.
++ */
++static int ud_dhcp = 1;
++static errno_t ud_if_output(ifnet_t ifp, mbuf_t m);
++
++static uint16_t
++ud_ip_sum(const uint8_t *h, unsigned n)
++{
++	uint32_t sum = 0;
++	for (unsigned i = 0; i + 1 < n; i += 2) {
++		sum += (uint32_t)(h[i] << 8 | h[i + 1]);
++	}
++	while (sum >> 16) {
++		sum = (sum & 0xffff) + (sum >> 16);
++	}
++	return (uint16_t)~sum;
++}
++
++/* true: the frame was a DHCP request to a server (answered or ignored), not for the stack */
++static bool
++ud_dhcp_frame(const uint8_t *f, uint32_t len)
++{
++	if (!ud_dhcp || ud.ifp == NULL || len < 14 + 20 + 8 + 240 || f[12] != 0x08 || f[13] != 0x00) {
++		return false;
++	}
++	const uint8_t *ip = f + 14;
++	uint32_t ihl = (ip[0] & 0xfu) * 4;
++	if ((ip[0] >> 4) != 4 || ihl < 20 || ip[9] != 17 || 14 + ihl + 8 + 240 > len) {
++		return false;
++	}
++	const uint8_t *udp = ip + ihl;
++	if (udp[0] != 0 || udp[1] != 68 || udp[2] != 0 || udp[3] != 67) {
++		return false;
++	}
++	const uint8_t *bp = udp + 8;
++	uint32_t blen = len - (uint32_t)(bp - f);
++	static const uint8_t cookie[4] = { 0x63, 0x82, 0x53, 0x63 };
++	if (bp[0] != 1 || memcmp(bp + 236, cookie, 4) != 0) {
++		return true;
++	}
++	uint8_t type = 0;
++	for (uint32_t o = 240; o + 1 < blen && bp[o] != 255;) {
++		if (bp[o] == 0) {
++			o++;
++			continue;
++		}
++		if (o + 2 + bp[o + 1] > blen) {
++			break;
++		}
++		if (bp[o] == 53 && bp[o + 1] >= 1) {
++			type = bp[o + 2];
++		}
++		o += 2 + bp[o + 1];
++	}
++	static unsigned logged;
++	if (logged++ < 10) {
++		printf("SWEET USB: DHCP %s from the PC (%02x:%02x:%02x:%02x:%02x:%02x)\n",
++		    type == 1 ? "DISCOVER" : type == 3 ? "REQUEST" : type == 7 ? "RELEASE" : type == 8 ? "INFORM" : "message",
++		    bp[28], bp[29], bp[30], bp[31], bp[32], bp[33]);
++	}
++	if (type != 1 && type != 3) {
++		return true;
++	}
++	/* Ethernet 14 + IPv4 20 + UDP 8 + BOOTP 300 */
++	const uint32_t flen = 14 + 20 + 8 + 300;
++	mbuf_t m = NULL;
++	if (mbuf_gethdr(MBUF_DONTWAIT, MBUF_TYPE_DATA, &m) != 0 || mbuf_mclget(MBUF_DONTWAIT, MBUF_TYPE_DATA, &m) != 0 ||
++	    !(mbuf_flags(m) & MBUF_EXT) || mbuf_maxlen(m) < flen) {
++		if (m != NULL) {
++			mbuf_freem(m);
++		}
++		return true;
++	}
++	uint8_t *r = mbuf_data(m);
++	bzero(r, flen);
++	memset(r, 0xff, 6);
++	memcpy(r + 6, ud_phone_mac, 6);
++	r[12] = 0x08;
++	uint8_t *rip = r + 14;
++	rip[0] = 0x45;
++	rip[2] = (uint8_t)((20 + 8 + 300) >> 8);
++	rip[3] = (uint8_t)(20 + 8 + 300);
++	rip[8] = 64;
++	rip[9] = 17;
++	rip[12] = 192; rip[13] = 168; rip[14] = 7; rip[15] = 2;
++	memset(rip + 16, 0xff, 4);
++	uint16_t sum = ud_ip_sum(rip, 20);
++	rip[10] = (uint8_t)(sum >> 8);
++	rip[11] = (uint8_t)sum;
++	uint8_t *ru = rip + 20;
++	ru[1] = 67;
++	ru[3] = 68;
++	ru[4] = (uint8_t)((8 + 300) >> 8);
++	ru[5] = (uint8_t)(8 + 300);             /* UDP checksum 0: none (IPv4) */
++	uint8_t *rb = ru + 8;
++	rb[0] = 2;                              /* BOOTREPLY, Ethernet, 6-byte address */
++	rb[1] = 1;
++	rb[2] = 6;
++	memcpy(rb + 4, bp + 4, 4);              /* xid */
++	memcpy(rb + 10, bp + 10, 2);            /* flags */
++	rb[16] = 192; rb[17] = 168; rb[18] = 7; rb[19] = 1;     /* yiaddr: the PC */
++	rb[20] = 192; rb[21] = 168; rb[22] = 7; rb[23] = 2;     /* siaddr: us */
++	memcpy(rb + 28, bp + 28, 16);           /* chaddr */
++	memcpy(rb + 236, cookie, 4);
++	static const uint8_t opt[] = {
++		53, 1, 0,                       /* message type, filled in */
++		54, 4, 192, 168, 7, 2,          /* server id */
++		51, 4, 0x00, 0x09, 0x3a, 0x80,  /* lease: 7 days */
++		1, 4, 255, 255, 255, 0,         /* subnet mask; no router, no DNS */
++		255,
++	};
++	memcpy(rb + 240, opt, sizeof(opt));
++	rb[242] = type == 1 ? 2 : 5;            /* OFFER / ACK */
++	mbuf_setlen(m, flen);
++	mbuf_pkthdr_setlen(m, flen);
++	ud_if_output(ud.ifp, m);
++	if (logged <= 10) {
++		printf("SWEET USB: DHCP %s 192.168.7.1/24 to the PC\n", type == 1 ? "OFFER" : "ACK");
++	}
++	return true;
++}
++
+ static void
+ ud_rx_done(void)
+ {
+@@ -497,6 +847,28 @@ ud_rx_done(void)
+ 	ud_sync(UD_TRB_RX, 16);
+ 	uint32_t len = UD_FRAME_MAX - (t[2] & 0xffffff);
+ 	ud_sync(UD_RX, UD_FRAME_MAX);
++	uint32_t off = 0;
++	if (ud_ncm) {
++		/* NTH16 "NCMH" (wNdpIndex at +10) -> NDP16 "NCM0", {index, length} pairs: the first datagram */
++		const uint8_t *b = (const uint8_t *)(ud.dma + UD_RX);
++		uint32_t ndp = len >= 12 ? (uint32_t)(b[10] | b[11] << 8) : 0;
++		if (len < 12 || memcmp(b, "NCMH", 4) != 0 || ndp + 16 > len || memcmp(b + ndp, "NCM0", 4) != 0) {
++			ud_rx_arm();
++			return;
++		}
++		off = (uint32_t)(b[ndp + 8] | b[ndp + 9] << 8);
++		uint32_t dl = (uint32_t)(b[ndp + 10] | b[ndp + 11] << 8);
++		if (off == 0 || off + dl > len) {
++			ud_rx_arm();
++			return;
++		}
++		len = dl;
++	}
++	if (len <= ETHER_MAX_LEN && ud_dhcp_frame((const uint8_t *)(ud.dma + UD_RX + off), len)) {
++		ud.rx_frames++;
++		ud_rx_arm();
++		return;
++	}
+ 	if (ud.ifp != NULL && len >= ETHER_HDR_LEN && len <= ETHER_MAX_LEN) {
+ 		/*
+ 		 * One mbuf with a 2 KiB cluster holds any frame. (mbuf_allocpacket
+@@ -508,7 +880,7 @@ ud_rx_done(void)
+ 		    mbuf_mclget(MBUF_DONTWAIT, MBUF_TYPE_DATA, &m) == 0 &&
+ 		    (mbuf_flags(m) & MBUF_EXT) && mbuf_maxlen(m) >= len) {
+ 			struct ifnet_stat_increment_param stats = {};
+-			memcpy(mbuf_data(m), (const void *)(ud.dma + UD_RX), len);
++			memcpy(mbuf_data(m), (const void *)(ud.dma + UD_RX + off), len);
+ 			mbuf_setlen(m, len);
+ 			mbuf_pkthdr_setlen(m, len);
+ 			void *frame_header = mbuf_data(m);
+@@ -540,7 +912,24 @@ ud_tx_kick_locked(void)
+ 			mbuf_freem(m);
+ 			continue;
+ 		}
+-		mbuf_copydata(m, 0, len, (void *)(ud.dma + UD_TX));
++		if (ud_ncm) {
++			/* NTH16 (12) + NDP16 (16: one datagram and the terminator) + the frame at 28 */
++			uint8_t *b = (uint8_t *)(ud.dma + UD_TX);
++			uint16_t total = (uint16_t)(28 + len), seq = (uint16_t)ud.tx_frames;
++			bzero(b, 28);
++			memcpy(b, "NCMH", 4);
++			b[4] = 12; b[6] = (uint8_t)seq; b[7] = (uint8_t)(seq >> 8);
++			b[8] = (uint8_t)total; b[9] = (uint8_t)(total >> 8);
++			b[10] = 12;                                     /* wNdpIndex */
++			memcpy(b + 12, "NCM0", 4);
++			b[16] = 16;                                     /* wLength */
++			b[20] = 28;                                     /* datagram index */
++			b[22] = (uint8_t)len; b[23] = (uint8_t)(len >> 8);
++			mbuf_copydata(m, 0, len, (void *)(ud.dma + UD_TX + 28));
++			len += 28;
++		} else {
++			mbuf_copydata(m, 0, len, (void *)(ud.dma + UD_TX));
++		}
+ 		mbuf_freem(m);
+ 		/* A frame of a multiple of 512 bytes would need a zero-length
+ 		 * packet to end it; one pad byte does the same (IP ignores it). */
+@@ -556,6 +945,19 @@ ud_tx_kick_locked(void)
+ static errno_t
+ ud_if_output(ifnet_t ifp, mbuf_t m)
+ {
++	/*
++	 * 0303: the first IPv4 packets for addresses off the link: proof that iOS routes through the PC
++	 * (netsvcd made ue0 the primary service). Multicast and broadcast do not count.
++	 */
++	static unsigned offlink;
++	uint8_t h[38];
++	if (offlink < 12 && mbuf_pkthdr_len(m) >= sizeof(h) && mbuf_copydata(m, 0, sizeof(h), h) == 0 &&
++	    h[12] == 0x08 && h[13] == 0x00 && h[14] == 0x45 && !(h[30] == 192 && h[31] == 168 && h[32] == 7) &&
++	    h[30] < 224 && !(h[30] == 127)) {
++		offlink++;
++		printf("SWEET USB: off-link packet %u: to %u.%u.%u.%u proto %u port %u\n", offlink, h[30], h[31], h[32],
++		    h[33], h[23], (h[23] == 6 || h[23] == 17) ? (unsigned)(h[36] << 8 | h[37]) : 0);
++	}
+ 	lck_mtx_lock(ud.lock);
+ 	if (ud.txq_count == UD_TXQ || !ud.configured) {
+ 		lck_mtx_unlock(ud.lock);
+@@ -674,17 +1076,21 @@ ud_event(uint32_t ev)
+ 	if (ev & 1) {                   /* device event */
+ 		uint32_t type = (ev >> 8) & 0xf;
+ 		if (type == 1) {        /* USB reset */
++			ud_unconfigure();
+ 			dwc_wr(DCFG, dwc_rd(DCFG) & ~(0x7fu << 3));
+ 			printf("SWEET USB: bus reset\n");
+ 		} else if (type == 2) { /* connect done */
+ 			uint32_t speed = dwc_rd(DSTS) & 7;
+-			/* ep0 max packet: 64 at high/full speed (modify action) */
+-			ud_epcmd(0, DEPCMD_SETEPCONFIG, (0u << 1) | (64u << 3) | (2u << 30),
++			ud_conn_ss = speed == 4;
++			/* ep0 max packet: 64 at high/full speed, 512 at SuperSpeed (modify action) */
++			uint32_t mps = ud_conn_ss ? 512u : 64u;
++			ud_epcmd(0, DEPCMD_SETEPCONFIG, (0u << 1) | (mps << 3) | (2u << 30),
+ 			    (1u << 8) | (1u << 10) | (0u << 25), 0);
+-			ud_epcmd(1, DEPCMD_SETEPCONFIG, (0u << 1) | (64u << 3) | (2u << 30),
++			ud_epcmd(1, DEPCMD_SETEPCONFIG, (0u << 1) | (mps << 3) | (2u << 30),
+ 			    (1u << 8) | (1u << 10) | (1u << 25), 0);
+ 			printf("SWEET USB: connected, speed %u\n", speed);
+ 		} else if (type == 0) {
++			ud_unconfigure();
+ 			printf("SWEET USB: disconnect\n");
+ 		}
+ 		return;
+@@ -693,8 +1099,13 @@ ud_event(uint32_t ev)
+ 	unsigned type = (ev >> 6) & 0xf;
+ 	unsigned status = (ev >> 12) & 0xf;
+ 
++	if (type == 1 && ep < 8) {
++		ud_res[ep] = 0;         /* XferComplete of a one-TRB transfer: the resource is free */
++	}
+ 	if (ep == EP_RX && type == 1) {
+-		ud_rx_done();
++		if (ud.configured) {
++			ud_rx_done();
++		}
+ 		return;
+ 	}
+ 	if (ep == EP_TX && type == 1) {
+@@ -742,8 +1153,15 @@ ud_event(uint32_t ev)
+ static void
+ ud_thread(void *arg __unused, wait_result_t wr __unused)
+ {
+-	uint32_t ticks = 0;
++	uint32_t ticks = 0, last_dsts = ~0u, changes = 0;
+ 	for (;;) {
++		/* 0301: every change of the link state (DSTS bits 21:18) and connect speed, the first 40 */
++		uint32_t dsts = dwc_rd(DSTS);
++		if (((dsts ^ last_dsts) & ((0xfu << 18) | 7u)) && changes < 40) {
++			changes++;
++			printf("SWEET USB: t=%u ms link state %u speed %u (DSTS 0x%08x)\n", ticks, (dsts >> 18) & 0xf, dsts & 7, dsts);
++			last_dsts = dsts;
++		}
+ 		uint32_t count = dwc_rd(GEVNTCOUNT) & 0xffff;
+ 		if (count) {
+ 			ud_sync(UD_EVT, UD_EVT_SIZE);
+@@ -774,6 +1192,66 @@ ud_thread(void *arg __unused, wait_result_t wr __unused)
+ extern uint32_t sweet_log_copy(uint64_t *pos, char *out, uint32_t max);
+ extern uint64_t sweet_log_position(void);
+ 
++/*
++ * 0302: the live log over TCP as well, port 5141 on the phone (192.168.7.2). The PC connects out,
++ * so its firewall needs no inbound rule (Windows: tools/windows/usblog.ps1). Each connection gets
++ * the last 64 KiB, then the new bytes every 100 ms. Nothing here may print.
++ */
++static void
++ud_tcplog_thread(void *arg __unused, wait_result_t wr __unused)
++{
++	static char chunk[1400];
++	socket_t ls = NULL;
++	for (;;) {
++		if (ls == NULL) {
++			ud_sleep_ms(1000);
++			if (!ud.configured) {
++				continue;
++			}
++			if (sock_socket(PF_INET, SOCK_STREAM, IPPROTO_TCP, NULL, NULL, &ls) != 0) {
++				ls = NULL;
++				continue;
++			}
++			int on = 1;
++			(void)sock_setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
++			struct sockaddr_in a;
++			bzero(&a, sizeof(a));
++			a.sin_len = sizeof(a);
++			a.sin_family = AF_INET;
++			a.sin_port = htons(5141);
++			if (sock_bind(ls, (struct sockaddr *)&a) != 0 || sock_listen(ls, 1) != 0) {
++				sock_close(ls);
++				ls = NULL;
++				continue;
++			}
++		}
++		socket_t cs = NULL;
++		if (sock_accept(ls, NULL, 0, 0, NULL, NULL, &cs) != 0 || cs == NULL) {
++			ud_sleep_ms(100);
++			continue;
++		}
++		uint64_t pos = sweet_log_position();
++		pos = pos > 65536 ? pos - 65536 : 0;
++		for (;;) {
++			uint32_t n;
++			int err = 0;
++			while ((n = sweet_log_copy(&pos, chunk, sizeof(chunk))) > 0) {
++				struct iovec iov = { .iov_base = chunk, .iov_len = n };
++				struct msghdr msg = { .msg_iov = &iov, .msg_iovlen = 1 };
++				size_t sent = 0;
++				if ((err = sock_send(cs, &msg, 0, &sent)) != 0) {
++					break;
++				}
++			}
++			if (err != 0) {
++				break;
++			}
++			ud_sleep_ms(100);
++		}
++		sock_close(cs);
++	}
++}
++
+ static void
+ ud_log_thread(void *arg __unused, wait_result_t wr __unused)
+ {
+@@ -812,6 +1290,231 @@ ud_log_thread(void *arg __unused, wait_result_t wr __unused)
+ 	}
+ }
+ 
++static void
++phy_wr(vm_offset_t base, uint32_t off, uint32_t v)
++{
++	*(volatile uint32_t *)(base + off) = v;
++	__asm__ volatile ("dsb sy" ::: "memory");
++}
++
++#if !defined(ARM64_BOARD_CONFIG_TAIMEN)
++/*
++ * Pixel 1 (MSM8996): the high-speed PHY is a QUSB2 v1 (DT qusb@7411000, 0x180 long). If the boot
++ * loader left it powered down or its PLL unlocked, it is brought up as the downstream phy-msm-qusb.c
++ * does: block reset (GCC QUSB2PHY_PRIM_BCR), power down, the DT's qcom,qusb-phy-init-seq (read from
++ * the running TWRP), the TUNE2 high nibble from the efuse (0x7024c bits 24:21), power up, PLL lock.
++ * The reference is single ended (rx1_usb2_clkref stays off under Linux as well).
++ * sweetusbphy=0 leaves the PHY alone, 1 (default) starts it if it is down, 2 always reloads it.
++ */
++#define GCC_QUSB2PHY_PRIM_BCR   0x12038
++#define QUSB2_PLL_STATUS        0x38                    /* PLL_LOCKED, bit 5 */
++#define QUSB2_PORT_TUNE2        0x84
++#define QUSB2_PORT_POWERDOWN    0xb4
++#define QUSB2_CLAMP_N_EN        (1u << 5)
++#define QUSB2_FREEZIO_N         (1u << 1)
++#define QUSB2_POWER_DOWN        (1u << 0)
++#define QUSB2_EFUSE_PA          0x00070000
++#define QUSB2_EFUSE_TUNE2       0x24c
++
++static const uint8_t qusb2_seq[][2] = {                 /* { register, value } */
++	{ 0x80, 0xa8 }, { 0x84, 0x63 }, { 0x88, 0x83 }, { 0x8c, 0xc0 }, { 0x90, 0x03 },
++	{ 0x08, 0x30 }, { 0x0c, 0x79 }, { 0x10, 0x21 }, { 0x9c, 0x14 }, { 0x1c, 0x9f }, { 0x18, 0x00 },
++};
++
++static void
++ud_qusb2_dump(vm_offset_t hs, const char *when)
++{
++	printf("SWEET USB: QUSB2 %s: PLL 08:%02x 0c:%02x 10:%02x 18:%02x 1c:%02x status %02x; "
++	    "tune %02x %02x %02x %02x %02x test2 %02x powerdown %02x test1 %02x intr %02x\n", when,
++	    usb_rd(hs, 0x08) & 0xff, usb_rd(hs, 0x0c) & 0xff, usb_rd(hs, 0x10) & 0xff, usb_rd(hs, 0x18) & 0xff,
++	    usb_rd(hs, 0x1c) & 0xff, usb_rd(hs, QUSB2_PLL_STATUS) & 0xff,
++	    usb_rd(hs, 0x80) & 0xff, usb_rd(hs, 0x84) & 0xff, usb_rd(hs, 0x88) & 0xff, usb_rd(hs, 0x8c) & 0xff,
++	    usb_rd(hs, 0x90) & 0xff, usb_rd(hs, 0x9c) & 0xff, usb_rd(hs, QUSB2_PORT_POWERDOWN) & 0xff,
++	    usb_rd(hs, 0xb8) & 0xff, usb_rd(hs, 0xbc) & 0xff);
++}
++
++static void
++ud_qusb2_on(void)
++{
++	int mode = 1;
++	PE_parse_boot_argn("sweetusbphy", &mode, sizeof(mode));
++	vm_offset_t gcc = ml_io_map(GCC_PA, GCC_SIZE);
++	vm_offset_t hs = ml_io_map(QUSB2_PA, QUSB2_SIZE);
++	vm_offset_t fuse = ml_io_map(QUSB2_EFUSE_PA, 0x1000);
++	if (gcc == 0 || hs == 0 || fuse == 0) {
++		printf("SWEET USB: PHY map failed\n");
++		return;
++	}
++	ud_qusb2_dump(hs, "from the boot loader");
++	bool down = (usb_rd(hs, QUSB2_PORT_POWERDOWN) & QUSB2_POWER_DOWN) || !(usb_rd(hs, QUSB2_PLL_STATUS) & (1u << 5));
++	if (mode == 0 || (mode == 1 && !down)) {
++		return;
++	}
++	phy_wr(gcc, GCC_QUSB2PHY_PRIM_BCR, 1);
++	delay(100);
++	phy_wr(gcc, GCC_QUSB2PHY_PRIM_BCR, 0);
++	delay(100);
++	phy_wr(hs, QUSB2_PORT_POWERDOWN, QUSB2_CLAMP_N_EN | QUSB2_FREEZIO_N | QUSB2_POWER_DOWN);
++	for (unsigned i = 0; i < sizeof(qusb2_seq) / sizeof(qusb2_seq[0]); i++) {
++		phy_wr(hs, qusb2_seq[i][0], qusb2_seq[i][1]);
++	}
++	uint32_t tune2 = (usb_rd(fuse, QUSB2_EFUSE_TUNE2) >> 21) & 0xf;
++	if (tune2 != 0) {
++		phy_wr(hs, QUSB2_PORT_TUNE2, (usb_rd(hs, QUSB2_PORT_TUNE2) & 0x0f) | (tune2 << 4));
++	}
++	phy_wr(hs, QUSB2_PORT_POWERDOWN, QUSB2_CLAMP_N_EN | QUSB2_FREEZIO_N);
++	int i;
++	for (i = 0; i < 50 && !(usb_rd(hs, QUSB2_PLL_STATUS) & (1u << 5)); i++) {
++		delay(100);
++	}
++	printf("SWEET USB: QUSB2 restarted, efuse tune2 0x%x, PLL %s after %d00 us\n", tune2,
++	    (usb_rd(hs, QUSB2_PLL_STATUS) & (1u << 5)) ? "locked" : "NOT locked", i);
++	ud_qusb2_dump(hs, "now");
++}
++#endif
++
++#if defined(ARM64_BOARD_CONFIG_TAIMEN)
++/*
++ * 0301: ABL powers its USB PHYs down when it boots a kernel. Boot 132 (SuperSpeed): the link sat in
++ * RX.Detect (DSTS link state 5) and the PC never saw a connect; the QUSB2 PHY read PWR_CTRL1 0x23
++ * (POWER_DOWN set) and PLL_STATUS 0x64 (CORE_READY clear), so high speed had no UTMI clock either
++ * (boots 129/131). Both come back up here as Linux brings them up: phy-qcom-qusb2.c msm8998_phy_cfg
++ * (disable_ctrl is POWER_DOWN only; ABL's tuning stays) and phy-qcom-qmp-usbc.c msm8998_usb3phy_cfg
++ * (serdes +0x000, tx/rx +0x200/+0x400, tx2/rx2 +0x600/+0x800, PCS_MISC +0xa00, PCS +0xc00; tables
++ * below). The Type-C lane select (PCS_MISC) stays as ABL set it unless sweetusbflip=0/1 says.
++ * sweetusbphy=0 leaves the PHYs alone, 1 (default) restarts what is down, 2 always reloads the USB3 PHY.
++ */
++#define QMP_PA                  0x0c010000
++#define QMP_PCS                 0xc00
++#define QMP_PCS_MISC            0xa00
++#define QMP_SW_RESET            (QMP_PCS + 0x000)
++#define QMP_POWER_DOWN          (QMP_PCS + 0x004)       /* SW_PWRDN, bit 0, active low */
++#define QMP_START               (QMP_PCS + 0x008)       /* SERDES_START | PCS_START */
++#define QMP_PCS_STATUS          (QMP_PCS + 0x174)       /* PHYSTATUS (bit 6) while initialising */
++#define GCC_USB3_PHY_AUX_CBCR   0x50000
++#define GCC_USB3_PHY_PIPE_CBCR  0x50004
++#define QUSB2_PLL_STATUS        0x1a0                   /* CORE_READY_STATUS, bit 0 */
++#define QUSB2_PWR_CTRL1         0x210                   /* POWER_DOWN, bit 0 */
++
++static const uint16_t qmp_serdes_tbl[][2] = {      /* Linux msm8998_usb3_serdes_tbl */
++	{ 0x138, 0x30 }, { 0x034, 0x04 }, { 0x080, 0x14 }, { 0x03c, 0x06 }, { 0x08c, 0x08 },
++	{ 0x15c, 0x06 }, { 0x164, 0x01 }, { 0x13c, 0x80 }, { 0x0b0, 0x82 }, { 0x0b8, 0xab },
++	{ 0x0bc, 0xea }, { 0x0c0, 0x02 }, { 0x060, 0x06 }, { 0x068, 0x16 }, { 0x070, 0x36 },
++	{ 0x0dc, 0x00 }, { 0x0d8, 0x3f }, { 0x0f8, 0x01 }, { 0x0f4, 0xc9 }, { 0x148, 0x0a },
++	{ 0x0a0, 0x00 }, { 0x09c, 0x34 }, { 0x098, 0x15 }, { 0x090, 0x04 }, { 0x154, 0x00 },
++	{ 0x094, 0x00 }, { 0x0f0, 0x00 }, { 0x00c, 0x0a }, { 0x048, 0x07 }, { 0x0d0, 0x80 },
++	{ 0x184, 0x01 }, { 0x010, 0x01 }, { 0x01c, 0x31 }, { 0x020, 0x01 }, { 0x014, 0x00 },
++	{ 0x018, 0x00 }, { 0x024, 0x85 }, { 0x028, 0x07 },
++};
++static const uint16_t qmp_tx_tbl[][2] = {      /* Linux msm8998_usb3_tx_tbl */
++	{ 0x060, 0x10 }, { 0x0a4, 0x12 }, { 0x08c, 0x16 }, { 0x044, 0x00 },
++};
++static const uint16_t qmp_rx_tbl[][2] = {      /* Linux msm8998_usb3_rx_tbl */
++	{ 0x030, 0x0b }, { 0x0d4, 0x0f }, { 0x0d8, 0x4e }, { 0x0dc, 0x18 }, { 0x0f8, 0x07 },
++	{ 0x0fc, 0x80 }, { 0x104, 0x43 }, { 0x10c, 0x1c }, { 0x034, 0x75 }, { 0x03c, 0x00 },
++	{ 0x040, 0x00 }, { 0x044, 0x80 }, { 0x008, 0x0a }, { 0x014, 0x06 }, { 0x100, 0x00 },
++	{ 0x0c0, 0x03 }, { 0x164, 0x05 },
++};
++static const uint16_t qmp_pcs_tbl[][2] = {      /* Linux msm8998_usb3_pcs_tbl */
++	{ 0x0c8, 0x83 }, { 0x0cc, 0x09 }, { 0x0d0, 0xa2 }, { 0x0d4, 0x40 }, { 0x0c4, 0x02 },
++	{ 0x080, 0xd1 }, { 0x084, 0x1f }, { 0x088, 0x47 }, { 0x064, 0x1b }, { 0x00c, 0x9f },
++	{ 0x010, 0x9f }, { 0x014, 0xb7 }, { 0x018, 0x4e }, { 0x01c, 0x65 }, { 0x020, 0x6b },
++	{ 0x024, 0x15 }, { 0x028, 0x0d }, { 0x02c, 0x15 }, { 0x030, 0x0d }, { 0x034, 0x15 },
++	{ 0x038, 0x0d }, { 0x03c, 0x15 }, { 0x040, 0x0d }, { 0x044, 0x15 }, { 0x048, 0x0d },
++	{ 0x04c, 0x15 }, { 0x050, 0x0d }, { 0x05c, 0x02 }, { 0x0a0, 0x04 }, { 0x08c, 0x44 },
++	{ 0x070, 0xe7 }, { 0x074, 0x03 }, { 0x078, 0x40 }, { 0x07c, 0x00 }, { 0x1d8, 0x8a },
++	{ 0x0b8, 0x75 }, { 0x0b0, 0x86 }, { 0x0bc, 0x13 },
++};
++
++/* write the tables, or count the registers that differ from them */
++static unsigned
++qmp_tables(vm_offset_t qmp, bool write)
++{
++	static const struct {
++		uint32_t at;
++		const uint16_t (*t)[2];
++		unsigned n;
++	} part[] = {
++		{ 0x000, qmp_serdes_tbl, sizeof(qmp_serdes_tbl) / sizeof(qmp_serdes_tbl[0]) },
++		{ 0x200, qmp_tx_tbl, sizeof(qmp_tx_tbl) / sizeof(qmp_tx_tbl[0]) },
++		{ 0x400, qmp_rx_tbl, sizeof(qmp_rx_tbl) / sizeof(qmp_rx_tbl[0]) },
++		{ 0x600, qmp_tx_tbl, sizeof(qmp_tx_tbl) / sizeof(qmp_tx_tbl[0]) },
++		{ 0x800, qmp_rx_tbl, sizeof(qmp_rx_tbl) / sizeof(qmp_rx_tbl[0]) },
++		{ QMP_PCS, qmp_pcs_tbl, sizeof(qmp_pcs_tbl) / sizeof(qmp_pcs_tbl[0]) },
++	};
++	unsigned diff = 0;
++	for (unsigned k = 0; k < sizeof(part) / sizeof(part[0]); k++) {
++		for (unsigned i = 0; i < part[k].n; i++) {
++			uint32_t off = part[k].at + part[k].t[i][0];
++			if (write) {
++				phy_wr(qmp, off, part[k].t[i][1]);
++			} else if ((usb_rd(qmp, off) & 0xff) != part[k].t[i][1]) {
++				diff++;
++			}
++		}
++	}
++	return diff;
++}
++
++static void
++ud_phys_on(void)
++{
++	int mode = 1, flip = -1;
++	PE_parse_boot_argn("sweetusbphy", &mode, sizeof(mode));
++	PE_parse_boot_argn("sweetusbflip", &flip, sizeof(flip));
++	vm_offset_t gcc = ml_io_map(GCC_PA, GCC_SIZE);
++	vm_offset_t hs = ml_io_map(QUSB2_PA, QUSB2_SIZE);
++	vm_offset_t qmp = ml_io_map(QMP_PA, 0x1000);
++	if (gcc == 0 || hs == 0 || qmp == 0) {
++		printf("SWEET USB: PHY map failed\n");
++		return;
++	}
++	uint32_t aux = usb_rd(gcc, GCC_USB3_PHY_AUX_CBCR), pipe = usb_rd(gcc, GCC_USB3_PHY_PIPE_CBCR);
++	uint32_t pwr = usb_rd(hs, QUSB2_PWR_CTRL1) & 0xff;
++	unsigned diff = qmp_tables(qmp, false);
++	printf("SWEET USB: ABL's PHYs: QUSB2 PWR_CTRL1 0x%02x PLL_STATUS 0x%02x; USB3 SW_RESET 0x%x POWER_DOWN 0x%x "
++	    "START 0x%x PCS_STATUS 0x%02x PCS_MISC 0x%x, %u table values differ; aux CBCR 0x%08x pipe CBCR 0x%08x\n",
++	    pwr, usb_rd(hs, QUSB2_PLL_STATUS) & 0xff, usb_rd(qmp, QMP_SW_RESET), usb_rd(qmp, QMP_POWER_DOWN),
++	    usb_rd(qmp, QMP_START), usb_rd(qmp, QMP_PCS_STATUS), usb_rd(qmp, QMP_PCS_MISC), diff, aux, pipe);
++	if (mode == 0) {
++		return;
++	}
++	if (pwr & 1) {
++		phy_wr(hs, QUSB2_PWR_CTRL1, pwr & ~1u);
++		delay(200);                             /* Linux: 150 us for the PLL to lock */
++	}
++	if (aux & CBCR_CLK_OFF) {
++		phy_wr(gcc, GCC_USB3_PHY_AUX_CBCR, aux | 1);
++	}
++	phy_wr(gcc, GCC_USB3_PHY_PIPE_CBCR, pipe | 1); /* halt bit not meaningful (Linux BRANCH_HALT_SKIP) */
++	bool down = (usb_rd(qmp, QMP_SW_RESET) & 1) || !(usb_rd(qmp, QMP_POWER_DOWN) & 1) ||
++	    (usb_rd(qmp, QMP_START) & 3) != 3 || (usb_rd(qmp, QMP_PCS_STATUS) & (1u << 6));
++	if (flip == 0 || flip == 1) {
++		phy_wr(qmp, QMP_PCS_MISC, 2u | (uint32_t)flip);      /* SW_PORTSELECT_MUX | VAL */
++		down = true;
++	}
++	int i = 0;
++	if (down || mode >= 2) {
++		/* qmp_usbc_power_off, then qmp_usbc_init + qmp_usbc_power_on */
++		phy_wr(qmp, QMP_SW_RESET, 1);
++		phy_wr(qmp, QMP_START, 0);
++		phy_wr(qmp, QMP_POWER_DOWN, usb_rd(qmp, QMP_POWER_DOWN) | 1);
++		qmp_tables(qmp, true);
++		phy_wr(qmp, QMP_SW_RESET, 0);
++		phy_wr(qmp, QMP_START, 3);
++		for (i = 0; i < 100 && (usb_rd(qmp, QMP_PCS_STATUS) & (1u << 6)); i++) {
++			delay(100);
++		}
++	}
++	printf("SWEET USB: PHYs now: QUSB2 PWR_CTRL1 0x%02x PLL_STATUS 0x%02x (%s); USB3 %s, PCS_STATUS 0x%02x "
++	    "after %d00 us (%s), PCS_MISC 0x%x, aux CBCR 0x%08x pipe CBCR 0x%08x\n",
++	    usb_rd(hs, QUSB2_PWR_CTRL1) & 0xff, usb_rd(hs, QUSB2_PLL_STATUS) & 0xff,
++	    (usb_rd(hs, QUSB2_PLL_STATUS) & 1) ? "ready" : "NOT ready", (down || mode >= 2) ? "restarted" : "left running",
++	    usb_rd(qmp, QMP_PCS_STATUS) & 0xff, i, (usb_rd(qmp, QMP_PCS_STATUS) & (1u << 6)) ? "NOT ready" : "ready",
++	    usb_rd(qmp, QMP_PCS_MISC), usb_rd(gcc, GCC_USB3_PHY_AUX_CBCR), usb_rd(gcc, GCC_USB3_PHY_PIPE_CBCR));
++}
++#endif
++
+ static void
+ sweet_usb_gadget_start(vm_offset_t dwc)
+ {
+@@ -829,18 +1532,90 @@ sweet_usb_gadget_start(vm_offset_t dwc)
+ 	}
+ 	ud.dma_pa = ptoa_64(pn);
+ 	ud_if_create();
++#if defined(ARM64_BOARD_CONFIG_TAIMEN)
++	ud_phys_on();
++#else
++	ud_qusb2_on();
++#endif
+ 
+-	/* Device controller soft reset (PHY and global setup stay as ABL left them). */
+-	dwc_wr(DCTL, DCTL_CSFTRST);
+-	int i;
+-	for (i = 0; i < 500 && (dwc_rd(DCTL) & DCTL_CSFTRST); i++) {
+-		delay(1000);
++	/*
++	 * 0299, taimen: ABL runs this port at SuperSpeed (boot 129: DCFG speed 4) and the endpoint 0
++	 * setup after the soft reset timed out. The core may suspend the USB3 PHY (GUSB3PIPECTL.SUSPHY,
++	 * Linux's default) so that, at high speed, nothing waits for a PIPE clock.
++	 */
++#if defined(ARM64_BOARD_CONFIG_TAIMEN)
++	ud_ss = (dwc_rd(DCFG) & 7) == 4;
++	int want_ss = 1;
++	PE_parse_boot_argn("sweetusbss", &want_ss, sizeof(want_ss));
++	ud_ss = ud_ss && want_ss;
++#endif
++	if (!ud_ss) {
++		uint32_t pipe = dwc_rd(0xc2c0);
++		dwc_wr(0xc2c0, pipe | (1u << 17));
++		printf("SWEET USB: GUSB3PIPECTL 0x%08x -> 0x%08x (SUSPHY)\n", pipe, dwc_rd(0xc2c0));
+ 	}
+-	printf("SWEET USB: soft reset %s after %d ms, GCTL 0x%08x DCFG 0x%08x\n",
+-	    (dwc_rd(DCTL) & DCTL_CSFTRST) ? "STUCK" : "done", i, dwc_rd(GCTL), dwc_rd(DCFG));
+-	if (dwc_rd(DCTL) & DCTL_CSFTRST) {
+-		return;
++	printf("SWEET USB: %s (ABL's DCFG speed %u)\n", ud_ss ? "SuperSpeed" : "high speed", dwc_rd(DCFG) & 7);
++#if !defined(ARM64_BOARD_CONFIG_TAIMEN)
++	{
++		/* Linux runs this port with GUSB2PHYCFG 0x00002400 (USB2 PHY not suspended by the core) */
++		uint32_t u2 = dwc_rd(0xc200);
++		dwc_wr(0xc200, u2 & ~(1u << 6));
++		printf("SWEET USB: GUSB2PHYCFG 0x%08x -> 0x%08x\n", u2, dwc_rd(0xc200));
++	}
++#endif
++	int i;
++	int softrst = 1;
++	PE_parse_boot_argn("sweetusbrst", &softrst, sizeof(softrst));
++	if (!softrst) {
++		/*
++		 * 0301, sweetusbrst=0: no soft reset, only run/stop (as Linux restarts a gadget), in case the
++		 * reset is what drops the USB3 link (boot 132 stayed in RX.Detect after it).
++		 */
++		dwc_wr(DCTL, dwc_rd(DCTL) & ~DCTL_RUN_STOP);
++		for (i = 0; i < 500 && !(dwc_rd(DSTS) & DSTS_DEVCTRLHLT); i++) {
++			delay(1000);
++		}
++		printf("SWEET USB: stopped %s after %d ms (DSTS 0x%08x), GCTL 0x%08x DCFG 0x%08x\n",
++		    (dwc_rd(DSTS) & DSTS_DEVCTRLHLT) ? "(halted)" : "NOT halted", i, dwc_rd(DSTS), dwc_rd(GCTL), dwc_rd(DCFG));
++	} else {
++		/* Device controller soft reset (PHY and global setup stay as ABL left them). */
++		dwc_wr(DCTL, DCTL_CSFTRST);
++		for (i = 0; i < 500 && (dwc_rd(DCTL) & DCTL_CSFTRST); i++) {
++			delay(1000);
++		}
++		printf("SWEET USB: soft reset %s after %d ms, GCTL 0x%08x DCFG 0x%08x\n",
++		    (dwc_rd(DCTL) & DCTL_CSFTRST) ? "STUCK" : "done", i, dwc_rd(GCTL), dwc_rd(DCFG));
++#if !defined(ARM64_BOARD_CONFIG_TAIMEN)
++		int utmi = -1;
++		PE_parse_boot_argn("sweetusbutmi", &utmi, sizeof(utmi));
++		if (utmi == 1 || (utmi == -1 && (dwc_rd(DCTL) & DCTL_CSFTRST))) {
++			/*
++			 * The reset waits for the USB3 PHY's PIPE clock. Without it the core takes the UTMI
++			 * clock in its place (Linux dwc3-qcom.c dwc3_qcom_select_utmi_clk, DT
++			 * qcom,select-utmi-as-pipe-clk): GENERAL_CFG PIPE_UTMI_CLK_DIS (bit 8) around
++			 * PIPE_UTMI_CLK_SEL (bit 0) | PIPE3_PHYSTATUS_SW (bit 3).
++			 */
++			vm_offset_t q = ml_io_map(QSCRATCH_PA, 0x100);
++			if (q != 0) {
++				uint32_t g = usb_rd(q, 0x08);
++				phy_wr(q, 0x08, g | (1u << 8));
++				delay(500);
++				phy_wr(q, 0x08, g | (1u << 8) | (1u << 0) | (1u << 3));
++				delay(500);
++				phy_wr(q, 0x08, (g | (1u << 0) | (1u << 3)) & ~(1u << 8));
++				for (i = 0; i < 500 && (dwc_rd(DCTL) & DCTL_CSFTRST); i++) {
++					delay(1000);
++				}
++				printf("SWEET USB: UTMI clock as PIPE clock: GENERAL_CFG 0x%08x -> 0x%08x, soft reset %s after %d ms\n",
++				    g, usb_rd(q, 0x08), (dwc_rd(DCTL) & DCTL_CSFTRST) ? "STUCK" : "done", i);
++			}
++		}
++#endif
++		if (dwc_rd(DCTL) & DCTL_CSFTRST) {
++			return;
++		}
+ 	}
++	delay(10000);                           /* 0299: let the PHY clocks settle after the reset */
+ 
+ 	dwc_wr(GEVNTADRLO, (uint32_t)(ud.dma_pa + UD_EVT));
+ 	dwc_wr(GEVNTADRHI, (uint32_t)((ud.dma_pa + UD_EVT) >> 32));
+@@ -848,9 +1623,9 @@ sweet_usb_gadget_start(vm_offset_t dwc)
+ 	dwc_wr(GEVNTCOUNT, dwc_rd(GEVNTCOUNT) & 0xffff);
+ 	ud.evt_pos = 0;
+ 
+-	/* High speed, address 0 */
++	/* High speed (or SuperSpeed, 0300), address 0 */
+ 	uint32_t dcfg = dwc_rd(DCFG) & ~(7u | (0x7fu << 3));
+-	dwc_wr(DCFG, dcfg | 0);
++	dwc_wr(DCFG, dcfg | (ud_ss ? 4u : 0u));
+ 	/* Events: disconnect, USB reset, connect done */
+ 	dwc_wr(DEVTEN, 0x7);
+ 
+@@ -891,5 +1666,8 @@ sweet_usb_gadget_start(vm_offset_t dwc)
+ 	if (livelog && ud.ifp != NULL && kernel_thread_start(ud_log_thread, NULL, &thread) == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
+ 	}
++	if (livelog && ud.ifp != NULL && kernel_thread_start(ud_tcplog_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
+ }
+-#endif /* ARM64_BOARD_CONFIG_SWEET */
++#endif /* ARM64_BOARD_CONFIG_SWEET || ARM64_BOARD_CONFIG_TAIMEN */

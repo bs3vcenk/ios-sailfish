@@ -7,7 +7,8 @@ fork trees, and hakios). These are their claims; none has been reproduced here y
 Already working here, for reference: GPU (GLES on the Adreno 530, 56-58 fps), display, touch, buttons, battery
 and charging, brightness and display sleep, Wi-Fi (WPA2-PSK), Bluetooth pairing, haptics, thermal governor,
 TCC grants (Photos, Music, Podcasts and Health open; xnu 0204),
-Location Services with Wi-Fi positioning.
+Location Services with Wi-Fi positioning, USB Ethernet with the live kernel log and remote control
+(xnu 0206 and 0208, `tools/phonectl.py`).
 
 ## Priority order
 
@@ -21,7 +22,9 @@ Cheapest and most useful first.
 6. **Metal** (Maps, Weather's effects, Photos)
 
 Then, as wanted: Weather data and App Store browsing (sapd), video and HEIC decode, flashlight, SSH,
-USB networking, keychain storage, Wi-Fi improvements, camera, cellular.
+keychain storage, Wi-Fi improvements, camera, cellular.
+
+Done out of order, because it shortens every test: ~~USB networking and logs over USB~~ (xnu 0206, 0208).
 
 ## Items
 
@@ -136,11 +139,24 @@ USB networking, keychain storage, Wi-Fi improvements, camera, cellular.
 - lopro104/ios-sunfish (OpenSSH over Wi-Fi, key login), ios-umi, tosasitill/ios_plj110 (Sileo, Procursus).
   Would replace the TWRP / installer round trip for pushing files.
 
-### USB networking and logs over USB
+### USB networking and logs over USB (done, xnu 0206 and 0208)
 
-- ios-taimen: CDC-NCM USB gadget to the PC, the kernel log streamed over it, `tools/taimen/phonectl.py` taps,
-  swipes, types and takes screenshots; `tools/taimen/autoboot.sh` for unattended boots. ios-umi: USB Ethernet and
-  kernel log. Would shorten our debug loop (today: reboot to TWRP to pull logs).
+- **What there is:** boot-arg `sweetusb=2` makes the phone a USB Ethernet adapter (CDC ECM at high speed; NCM
+  with `sweetusbncm=1`) with a DHCP server for the computer's end (computer 192.168.7.1, phone 192.168.7.2).
+  The kernel log streams over TCP 5141 from the first line; TCP 5144 takes `tap`, `swipe`, `drag`, `key`,
+  `shot` and `fastboot`. `tools/phonectl.py` is the computer side. Ported from ios-taimen 0297-0305.
+- **Pixel 1 specifics:** the boot loader hands over the DWC3 (0x6a00000) powered and clocked with the QUSB2 PHY
+  (0x7411000) up and its PLL locked, so the driver only restarts the device controller. Two things differed
+  from the reference: `sys_noc_usb3_axi` (GCC 0x3008) reads 0xaaaaaaaa at hand-over and is switched on by the
+  driver, and `rx1_usb2_clkref` is off under Linux too (single-ended reference). A PHY bring-up from the
+  device tree's init sequence is in the driver for the case that the PHY is down (not needed so far).
+- **Fixed on the way:** endpoints are set up again after a bus reset (macOS sometimes re-enumerates a second
+  after the first enumeration; before, the link then stayed "inactive"). Checked with three forced
+  re-enumerations from the Mac.
+- **Results:** link up 6-10 s after `fastboot boot`; ping 1-5 ms; a 750 x 1334 screenshot in 0.8 s; a test
+  boot no longer needs TWRP to fetch its log or to get back to the boot loader.
+- **Open:** typing (ios-taimen 0307) and routing iOS's traffic through the computer (0303) are not ported;
+  one log client at a time; `tools/sweet-usbnet.sh` (Linux, static address, UDP log) predates the DHCP server.
 
 ### Keychain storage
 
