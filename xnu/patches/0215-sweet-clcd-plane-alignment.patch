@@ -1,0 +1,28 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 910da67..7cec364 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -443,7 +443,22 @@ AppleCLCD::start(IOService *provider)
+ 	gSweetFB = this;
+ 	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
+ 	setProperty("external", false);
+-	setProperty("DisplayPipePlaneBaseAlignment", 64ULL, 32);
++	/*
++	 * 0215 (ios-taimen 0315): a dictionary, as VideoToolbox's
++	 * FigGetAlignmentForIOSurfaceOutputToDisplayService reads it (DisplayPipePlaneBaseAlignment ->
++	 * PlaneBaseAlignmentLinear). As a number it crashed mediaserverd on every video (boot vid3:
++	 * -[__NSCFNumber objectForKey:], Safari's players ended with media error 3).
++	 */
++	{
++		OSDictionary *align = OSDictionary::withCapacity(1);
++		OSNumber *linear = OSNumber::withNumber(64ULL, 32);
++		if (align != NULL && linear != NULL) {
++			align->setObject("PlaneBaseAlignmentLinear", linear);
++			setProperty("DisplayPipePlaneBaseAlignment", align);
++		}
++		OSSafeReleaseNULL(linear);
++		OSSafeReleaseNULL(align);
++	}
+ 	registerService();
+ 	int accel = 1;
+ 	PE_parse_boot_argn("sweetaccel", &accel, sizeof(accel));

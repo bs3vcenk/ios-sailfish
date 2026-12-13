@@ -122,7 +122,7 @@ Done out of order, because it shortens every test: ~~USB networking and logs ove
 - Related: SuperProgramer64/HackiCloud does iCloud sign-in in Settings by signing on the owner's Mac over USB
   (hakios Poco X6 Pro only).
 
-### Video and HEIC decode (HEIC done, xnu 0210-0214; video open)
+### Video and HEIC decode (done in software: xnu 0210-0215, sweetgl)
 
 - **HEIC was:** every image opened with the right size and decoded to zeroes (ImageIO -> CMPhoto ->
   VideoToolbox's software HEVC decoder, in the app or in mediaserverd). Five IOSurface defects, found with a
@@ -139,9 +139,18 @@ Done out of order, because it shortens every test: ~~USB networking and logs ove
     luma rows ran into the chroma plane (green tops on narrow images).
 - **Result:** 16 of 16 wallpaper HEIC files decode, repeat decodes are identical, and a 4 x 4 grid of colour
   averages matches the same files decoded on a Mac to within 2 levels per channel.
-- **Open:** the wallpaper on the phone still uses the PNG twins (`tools/wallpaper-heic2png.sh`); video
-  playback (Yofuness/ios-sunfish: VideoToolbox on Venus, "vtvenus"; coreycusick/ios-guacamole: the display
-  takes NV12 `420v`/`420f` layers; ios-taimen: video plays in Safari) is not checked yet.
+- **Video was:** Safari's players loaded the metadata and ended with media error 3. An exception logger
+  inserted into mediaserverd (`research/roadmap/video/exclog.c`) showed why: VideoToolbox's
+  `FigGetAlignmentForIOSurfaceOutputToDisplayService` reads `DisplayPipePlaneBaseAlignment` of AppleCLCD as a
+  dictionary; ours was a number, and mediaserverd died on `-[__NSCFNumber objectForKey:]` (0215, ios-taimen
+  0315). Then the clips played, as solid green: `sweetgl` did not bind two-plane surfaces as textures. Now
+  each plane of a `420v`/`420f` surface is its own texture (R8 luma, RG8 chroma), after ios-taimen's eagl.c.
+- **Result:** 640x360 H.264 and HEVC test clips (ffmpeg `testsrc2`, served to Safari over the USB link) play
+  with the right picture and timecode. Best run: H.264 240 frames in 8.0 s, none dropped; HEVC 180 in 7.8 s.
+  With the SoC throttled to 959 MHz and both clips decoding, up to a quarter of the frames were dropped.
+- **Open:** no sound (item 4); decode is software only (ios-sunfish's Venus decoder, "vtvenus", would be the
+  hardware path); larger videos are not measured; the wallpaper on the phone still uses the PNG twins
+  (`tools/wallpaper-heic2png.sh`); 0216 makes the USB screenshot one consistent frame.
 
 ### Flashlight
 

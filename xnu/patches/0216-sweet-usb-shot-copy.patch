@@ -1,0 +1,42 @@
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+index 5ded6be..7e9025b 100644
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -20,6 +20,7 @@
+ #include <sys/param.h>
+ #include <sys/systm.h>
+ #include <kern/clock.h>
++#include <kern/kalloc.h>
+ #include <kern/thread.h>
+ #include <kern/sched_prim.h>
+ #include <machine/machine_routines.h>
+@@ -1428,12 +1429,26 @@ ctl_command(socket_t s, const char *line)
+ 			ctl_say(s, "ERR no surface on the panel yet\n");
+ 			return;
+ 		}
++		/*
++		 * 0216: one copy of the frame first. Sent row by row from the surface (0.8 s), the picture
++		 * was a mix of the frames drawn meanwhile: bands across a playing video (boots vid4, vid5).
++		 */
++		size_t row = (size_t)w * 4, total = row * h;
++		uint8_t *copy = total != 0 && total <= (64u << 20) ? kalloc_data(total, Z_WAITOK) : NULL;
++		for (uint32_t y = 0; copy != NULL && y < h; y++) {
++			memcpy(copy + (size_t)y * row, (const void *)(base + (uintptr_t)y * bpr), row);
++		}
++		sweet_fb_grab_release(ref);
++		if (copy == NULL) {
++			ctl_say(s, "ERR no memory for the frame\n");
++			return;
++		}
+ 		snprintf(reply, sizeof(reply), "SHOT %u %u\n", w, h);
+ 		int err = ctl_say(s, reply);
+-		for (uint32_t y = 0; y < h && err == 0; y++) {
+-			err = ctl_send(s, (const void *)(base + (uintptr_t)y * bpr), (size_t)w * 4);
++		if (err == 0) {
++			err = ctl_send(s, copy, total);
+ 		}
+-		sweet_fb_grab_release(ref);
++		kfree_data(copy, total);
+ 		if (err == 0) {
+ 			ctl_say(s, "OK\n");
+ 		}
