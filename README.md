@@ -98,6 +98,8 @@ Host tools besides Xcode 15.4 (unpacked at `research/xcode15/Xcode.app`; it runs
    sailfishwlan=1
    ```
 
+   Optional: `sweettherm_up=950 sweettherm_down=880` lets the SoC run hotter before the thermal governor slows the clocks (defaults 85 / 78 °C; the hard limit stays at 100 °C and the chip resets itself near 110 °C). On a heat-soaked phone, 60 s of page swipes had 46% of the frames at the full rate instead of 15%, peaking at 94 °C instead of 84 °C; the case gets hotter and charging is capped above 95 °C.
+
    Optional: `sweetiboost=1824 sweetiboostpwr=1478` (CPU clocks up while the UI moves: about 57–58 frames/s instead of 56–58, at the price of heat; 15–20 s of continuous animation can reach 85 °C, where the boost ends until the SoC has cooled). Boot-args are limited to 608 bytes; longer command lines are cut off silently. Join a network from Settings (or add `sailfishssid=` / `sailfishpsk=` to join at boot).
 
 5. **Logs and control:** with `sweetusb=2` and the phone on a USB cable: `tools/phonectl.py wait`, then `tools/phonectl.py log OUT.txt` (kernel log from boot on, live), `tools/phonectl.py shot OUT.png`, `tap X Y`, `swipe`, `home`, and `tools/phonectl.py fastboot` to get back to the boot loader for the next image. Coordinates are 750 x 1334, as in the bench scripts. After a hang or panic the log is still in the ring: boot TWRP (`fastboot boot twrp.img`), then `tools/sweet-log-pull.sh OUT.txt`.
