@@ -18,6 +18,11 @@ This project ports Apple's open-source XNU kernel (xnu-8796, the iOS 16 generati
 - **Location Services**: apps ask for permission and get a position from Wi-Fi positioning (Weather names the city). No GPS. Needs Bluetooth up (`sailfishbt=1`): without it bluetoothd crash-loops and locationd hangs behind it.
 - **HEIC images decode** (patches 0210-0214): iOS's software HEVC decoder was there all along; our IOSurface stood in its way. All 16 stock wallpaper HEIC files decode on the phone and match the same files decoded on a Mac to within 2 levels per channel.
 - **Video plays in Safari** (patch 0215 and `sweetgl`): 640x360 H.264 and HEVC test clips play with the right picture; H.264 held 30 frames/s with none dropped in the best run, with more drops when the SoC is thermally throttled or two clips decode at once. No sound yet.
+- **The speaker works** (patch 0209): iOS's sounds play through the audio DSP (ADSP) and the TFA9891 amplifier.
+  It needs the phone's own ADSP firmware (`adsp.mdt`, `adsp.b02`-`b09` from the modem partition) in
+  `/usr/standalone/firmware/sailfish-audio/` on the iOS root; without it there is no sound and nothing else changes.
+  The level is capped 20 dB under full scale (`sailfishaudiobelow`, eighths of a dB), because the amplifier runs
+  without its speaker protection. `sailfishaudio=0` turns sound off. No microphones, no earpiece, no headphone output yet.
 - **USB link to a computer** (patches 0206, 0208; boot-arg `sweetusb=2`): the phone is a USB Ethernet adapter (CDC ECM, high speed) with its own DHCP server, so macOS and Windows need no setup (computer 192.168.7.1, phone 192.168.7.2). Over it: the kernel log live from the first line (TCP 5141), and remote control (TCP 5144): taps, swipes, keys, a screenshot in under a second, and a restart into the boot loader. `tools/phonectl.py` is the computer side. The link is up about 6 seconds after `fastboot boot`.
 - **Wi-Fi**: the Settings Wi-Fi page lists networks, joins WPA2 networks with a password, forgets and rejoins; iOS gets its address by DHCP and Safari loads pages.
 
@@ -42,7 +47,7 @@ This project ports Apple's open-source XNU kernel (xnu-8796, the iOS 16 generati
 
 ## What does not work (yet)
 
-- **No Bluetooth, cellular, audio, camera, sensors, GPS, Touch ID or SEP.**
+- **No Bluetooth, cellular, microphones, camera, sensors, GPS, Touch ID or SEP.**
 - **Wi-Fi is WPA2-PSK only** (no WPA3, enterprise or open networks yet); 5 GHz is scanned passively, and turning Wi-Fi off does not power the chip down.
 - **No hardware video decoder.** HEIC images and video (H.264, HEVC) decode in software (see Status), so large or high-bitrate video will be slow. The root build still converts the stock wallpapers' HEIC layers to PNG (`tools/wallpaper-heic2png.sh`); that step predates the fix and has not been retired yet.
 - **No Metal.** CoreAnimation falls back to its OpenGL ES renderer, which is what runs on the GPU. Apps that need Metal do not work.

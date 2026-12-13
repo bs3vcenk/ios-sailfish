@@ -17,7 +17,7 @@ Cheapest and most useful first.
 1. ~~**Sandbox extensions for TCC** (Photos, Music, Podcasts, Health)~~ done in xnu 0204
 2. ~~**Location Services on**~~ done (Wi-Fi positioning; needs `sailfishbt=1`)
 3. **Bluetooth audio (A2DP)**: the codec stand-in
-4. **Speaker and microphones** (ADSP)
+4. ~~**Speaker**~~ done in xnu 0209; **microphones** open
 5. **Sensors** (rotation, compass, motion)
 6. **Metal** (Maps, Weather's effects, Photos)
 
@@ -76,14 +76,23 @@ Done out of order, because it shortens every test: ~~USB networking and logs ove
 - **Other ports with A2DP:** Yofuness/ios-sunfish (A2DP AAC + AVRCP + HFP), aTechGeekDev/ios-apollo (A2DP, HFP,
   AVRCP; UART at 921600 because 115200 stuttered).
 
-### 4. Speaker and microphones
+### 4. Speaker (done, xnu 0209) and microphones
 
-- **Our state:** the ADSP is not started.
-- **Best reference:** ios-taimen (Pixel 2 XL, MSM8998, the closest SoC to ours). Both TAS2557 speaker amps play
-  through the ADSP; the microphones reach iOS through the WCD9340 codec over SLIMbus, with the ADSP as bus manager.
-  Voice Memos records and plays back. `docs/taimen-audio-plan.md`, `docs/taimen-mic-plan.md`.
-- Also: ios-umi (speaker through the ADSP to a CS35L41, `SweetAudio.driver` + `/dev/sweet-audio`; mics not yet),
-  lopro104/ios-sunfish (speaker and mic).
+- **Result (2026-12-13):** iOS's sounds play through the speaker (confirmed by ear). The path: `SweetAudio.driver`
+  in mediaserverd writes to `/dev/sweet-audio`; the kernel (`iokit/Kernel/arm/SailfishAudio.cpp`, from ios-taimen
+  0317-0330) feeds an ASM stream on the ADSP, which plays it on quaternary MI2S (pins 58-61) into the TFA9891
+  (I2C 0x34 on BLSP2 QUP1, `bsd/dev/sailfish_tfa9891.c`).
+- **Differences from ios-taimen (MSM8998):**
+  - APR rides **SMD** here, not GLINK: edge 1, channel `apr_audio_svc`, doorbell APCS IPC bit 8. The ADSP
+    acknowledged a GLINK open of that name and never answered on it. No QRTR or pd-mapper is needed.
+  - The LPASS SMMU (0x1600000): stream 1 goes through context bank 1 with translation off. Writing sTLBGSYNC
+    (GR0 0x70) afterwards reset the phone; it is left out.
+  - The TFA9891 runs without its own DSP (as mainline `tfa989x.c`): no speaker protection, so the samples are
+    capped 20 dB under full scale (`sailfishaudiobelow`).
+- **Firmware:** `research/roadmap/pull-audio-fw.sh` reads `adsp.*` from the modem partition in TWRP; the boot-time
+  installer (`tools/mkinstall.py --dir`) puts it in `/usr/standalone/firmware/sailfish-audio/` once.
+- **Still open:** microphones (ios-taimen: WCD codec over SLIMbus, `docs/taimen-mic-plan.md`), earpiece, headphone
+  jack, a louder safe level (needs the amplifier's own DSP and its container file), sound for video.
 
 ### 5. Sensors
 
