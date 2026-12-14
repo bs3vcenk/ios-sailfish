@@ -9,7 +9,7 @@
 //! another queue's).
 
 use crate::bind::{push_block, resolve, Attachments, Slot, StageRef, Table};
-use crate::command::{Cmd, CommandBuffer, DispatchRegion, DrawCmd, PassCmd, ResolveCmd};
+use crate::command::{Cmd, CommandBuffer, Deferred, DispatchRegion, DrawCmd, PassCmd, ResolveCmd};
 use crate::device::{Device, Size};
 use crate::error::{invalid, not_yet, Error};
 use crate::ffi;
@@ -479,15 +479,17 @@ pub struct RenderCommandEncoder {
     height: u32,
     layers: u32,
     samples: u32,
-    attachments: Attachments,
+    attachments: Arc<Attachments>,
     has_depth: bool,
     has_stencil: bool,
     /// The store actions' resolves, recorded after the pass ends.
     resolves: Vec<ResolveCmd>,
     pipeline: Option<RenderPipelineState>,
     depth_stencil: Option<DepthStencilState>,
-    vertex: Table,
-    fragment: Table,
+    /// The argument tables, shared with the draws recorded from them: a change after a draw
+    /// copies the table (`Arc::make_mut`).
+    vertex: Arc<Table>,
+    fragment: Arc<Table>,
     viewport: [f64; 6],
     scissor: [u32; 4],
     cull: CullMode,
@@ -717,14 +719,14 @@ impl CommandBuffer {
             height,
             layers,
             samples,
-            attachments,
+            attachments: Arc::new(attachments),
             has_depth,
             has_stencil,
             resolves,
             pipeline: None,
             depth_stencil: None,
-            vertex: Table::default(),
-            fragment: Table::default(),
+            vertex: Arc::new(Table::default()),
+            fragment: Arc::new(Table::default()),
             viewport: [0.0, 0.0, width as f64, height as f64, 0.0, 1.0],
             scissor: [0, 0, width, height],
             cull: CullMode::None,
@@ -752,34 +754,34 @@ impl RenderCommandEncoder {
         Ok(())
     }
     pub fn set_vertex_buffer(&mut self, buffer: Option<&Buffer>, offset: u64, index: u32) -> Result<(), Error> {
-        self.vertex.set_buffer(buffer, offset, index)
+        Arc::make_mut(&mut self.vertex).set_buffer(buffer, offset, index)
     }
     pub fn set_fragment_buffer(&mut self, buffer: Option<&Buffer>, offset: u64, index: u32) -> Result<(), Error> {
-        self.fragment.set_buffer(buffer, offset, index)
+        Arc::make_mut(&mut self.fragment).set_buffer(buffer, offset, index)
     }
     pub fn set_vertex_buffer_offset(&mut self, offset: u64, index: u32) -> Result<(), Error> {
-        self.vertex.set_buffer_offset(offset, index)
+        Arc::make_mut(&mut self.vertex).set_buffer_offset(offset, index)
     }
     pub fn set_fragment_buffer_offset(&mut self, offset: u64, index: u32) -> Result<(), Error> {
-        self.fragment.set_buffer_offset(offset, index)
+        Arc::make_mut(&mut self.fragment).set_buffer_offset(offset, index)
     }
     pub fn set_vertex_bytes(&mut self, bytes: &[u8], index: u32) -> Result<(), Error> {
-        self.core.set_bytes(&mut self.vertex, bytes, index)
+        self.core.set_bytes(Arc::make_mut(&mut self.vertex), bytes, index)
     }
     pub fn set_fragment_bytes(&mut self, bytes: &[u8], index: u32) -> Result<(), Error> {
-        self.core.set_bytes(&mut self.fragment, bytes, index)
+        self.core.set_bytes(Arc::make_mut(&mut self.fragment), bytes, index)
     }
     pub fn set_vertex_texture(&mut self, texture: Option<&Texture>, index: u32) -> Result<(), Error> {
-        self.vertex.set_texture(texture, index)
+        Arc::make_mut(&mut self.vertex).set_texture(texture, index)
     }
     pub fn set_fragment_texture(&mut self, texture: Option<&Texture>, index: u32) -> Result<(), Error> {
-        self.fragment.set_texture(texture, index)
+        Arc::make_mut(&mut self.fragment).set_texture(texture, index)
     }
     pub fn set_vertex_sampler_state(&mut self, sampler: Option<&SamplerState>, index: u32) -> Result<(), Error> {
-        self.vertex.set_sampler(sampler, index)
+        Arc::make_mut(&mut self.vertex).set_sampler(sampler, index)
     }
     pub fn set_fragment_sampler_state(&mut self, sampler: Option<&SamplerState>, index: u32) -> Result<(), Error> {
-        self.fragment.set_sampler(sampler, index)
+        Arc::make_mut(&mut self.fragment).set_sampler(sampler, index)
     }
 
     /// `setViewport:`. Refused: a non-finite field, and depths outside [0, 1] (no depth clip
@@ -906,9 +908,189 @@ impl RenderCommandEncoder {
         self.draw(primitive, draw, Some(indices))
     }
 
+    /// Records a draw: the encoder's state as it is now. Its bindings are made on the queue's
+    /// thread (`PendingDraw::bind`), which works through a command buffer's draws while the caller
+    /// encodes the next ones; a draw the binder refuses fails the command buffer when it runs.
     fn draw(&mut self, primitive: PrimitiveType, call: DrawCall, indices: Option<&Buffer>) -> Result<(), Error> {
-        let p = self.pipeline.clone().ok_or_else(|| invalid("a draw without a render pipeline state"))?;
-        let device = self.core.device();
+        let _timed = crate::stats::timed(&crate::stats::S.record_ns);
+        let pipeline = self.pipeline.clone().ok_or_else(|| invalid("a draw without a render pipeline state"))?;
+        if matches!(call, DrawCall::Indexed { .. }) && indices.is_none() {
+            return Err(invalid("an indexed draw without indices"));
+        }
+        self.vertex.used(&mut self.core.used);
+        self.fragment.used(&mut self.core.used);
+        no_copy_of(&self.vertex, &mut self.core.no_copy);
+        no_copy_of(&self.fragment, &mut self.core.no_copy);
+        if let Some(b) = indices {
+            self.core.used.push(b.0.id);
+            no_copy_buffer(b, &mut self.core.no_copy);
+        }
+        crate::stats::S.draws.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let pending = Deferred::new(PendingDraw {
+            device: self.core.device(),
+            pipeline,
+            depth_stencil: self.depth_stencil.clone(),
+            vertex: self.vertex.clone(),
+            fragment: self.fragment.clone(),
+            attachments: self.attachments.clone(),
+            width: self.width,
+            height: self.height,
+            layers: self.layers,
+            samples: self.samples,
+            has_depth: self.has_depth,
+            has_stencil: self.has_stencil,
+            viewport: self.viewport,
+            scissor: self.scissor,
+            cull: self.cull,
+            winding: self.winding,
+            fill: self.fill,
+            stencil_ref: self.stencil_ref,
+            blend_color: self.blend_color,
+            depth_bias: self.depth_bias,
+            depth_clamp: self.depth_clamp,
+            primitive,
+            call,
+            indices: indices.cloned(),
+        });
+        self.core.cb.defer(&pending);
+        self.core.cmds.push(Cmd::Deferred(pending));
+        Ok(())
+    }
+
+    pub fn end_encoding(mut self) -> Result<(), Error> {
+        self.core.cmds.push(Cmd::EndPass);
+        for r in std::mem::take(&mut self.resolves) {
+            self.core.cmds.push(Cmd::Resolve(Box::new(r)));
+        }
+        self.core.end();
+        Ok(())
+    }
+}
+
+// ---- a recorded draw ----
+
+/// A draw as the encoder recorded it: the state it was made in, by value or shared.
+pub(crate) struct PendingDraw {
+    device: Device,
+    pipeline: RenderPipelineState,
+    depth_stencil: Option<DepthStencilState>,
+    vertex: Arc<Table>,
+    fragment: Arc<Table>,
+    attachments: Arc<Attachments>,
+    width: u32,
+    height: u32,
+    layers: u32,
+    samples: u32,
+    has_depth: bool,
+    has_stencil: bool,
+    viewport: [f64; 6],
+    scissor: [u32; 4],
+    cull: CullMode,
+    winding: Winding,
+    fill: TriangleFillMode,
+    stencil_ref: [u32; 2],
+    blend_color: [f32; 4],
+    depth_bias: [f32; 3],
+    depth_clamp: bool,
+    primitive: PrimitiveType,
+    call: DrawCall,
+    indices: Option<Buffer>,
+}
+
+impl PendingDraw {
+    /// Everything `bind` makes the command from, as words: the pipeline, the depth/stencil state
+    /// and every buffer, texture and sampler by address (the caller keeps this draw, and with it
+    /// those objects, for as long as it keeps the key), offsets and lengths, the pass and the
+    /// encoder's state, the call. Two draws of equal keys have equal commands: what `bind` reads
+    /// of an object beyond its address never changes after the object is made. `None` for a call
+    /// that is not worth a key (not a plain or indexed draw).
+    pub(crate) fn key(&self) -> Option<Vec<u64>> {
+        fn addr<T>(a: &Arc<T>) -> u64 {
+            Arc::as_ptr(a) as usize as u64
+        }
+        fn table(k: &mut Vec<u64>, t: &Table) {
+            k.push(((t.buffers.len() as u64) << 32) | ((t.textures.len() as u64) << 16) | t.samplers.len() as u64);
+            for (i, slot) in &t.buffers {
+                match slot {
+                    Slot::Buffer { buffer, offset } => k.extend([*i as u64, addr(&buffer.0), *offset]),
+                    Slot::Bytes { buffer, offset, len } => {
+                        k.extend([(1 << 32) | *i as u64, addr(&buffer.0), *offset, *len as u64])
+                    }
+                }
+            }
+            for (i, texture) in &t.textures {
+                k.extend([*i as u64, addr(&texture.0)]);
+            }
+            for (i, sampler) in &t.samplers {
+                k.extend([*i as u64, addr(&sampler.0)]);
+            }
+            for (i, len) in &t.threadgroup {
+                k.extend([(2 << 32) | *i as u64, *len as u64]);
+            }
+        }
+        let mut k = Vec::with_capacity(96);
+        match &self.call {
+            DrawCall::Primitives { vertex_start, vertex_count, instance_count, base_instance } => {
+                k.extend([1, *vertex_start as u64, *vertex_count as u64, *instance_count as u64, *base_instance as u64])
+            }
+            DrawCall::Indexed { index_type, index_buffer, index_count, index_offset, instance_count, base_vertex,
+                                base_instance } => k.extend([
+                2,
+                index_type.as_raw() as u64,
+                index_buffer.token as u64,
+                index_buffer.length,
+                *index_count as u64,
+                *index_offset,
+                *instance_count as u64,
+                *base_vertex as u32 as u64,
+                *base_instance as u64,
+            ]),
+            _ => return None,
+        }
+        k.push(addr(&self.pipeline.0));
+        k.push(self.depth_stencil.as_ref().map_or(0, |d| addr(&d.0)));
+        k.push(self.indices.as_ref().map_or(0, |b| addr(&b.0)));
+        table(&mut k, &self.vertex);
+        table(&mut k, &self.fragment);
+        // the pass's attachments, for a pipeline that reads them (a framebuffer fetch binds the
+        // attachment's view); other draws' commands hold nothing of them
+        if self.reads_attachments() {
+            for a in self.attachments.iter() {
+                match a {
+                    Some((texture, level, slice)) => k.extend([addr(&texture.0), ((*level as u64) << 32) | *slice as u64]),
+                    None => k.push(0),
+                }
+            }
+        }
+        k.extend([
+            ((self.width as u64) << 32) | self.height as u64,
+            ((self.layers as u64) << 32) | self.samples as u64,
+            (self.has_depth as u64) | (self.has_stencil as u64) << 1 | (self.depth_clamp as u64) << 2,
+            self.primitive.as_raw() as u64,
+            self.cull.as_raw() as u64,
+            self.winding.as_raw() as u64,
+            self.fill.as_raw() as u64,
+            ((self.stencil_ref[0] as u64) << 32) | self.stencil_ref[1] as u64,
+        ]);
+        k.extend(self.viewport.iter().map(|v| v.to_bits()));
+        k.extend(self.scissor.iter().map(|v| *v as u64));
+        k.extend(self.blend_color.iter().map(|v| v.to_bits() as u64));
+        k.extend(self.depth_bias.iter().map(|v| v.to_bits() as u64));
+        Some(k)
+    }
+
+    /// Whether the pipeline (its base compile) reads the pass's attachments.
+    pub(crate) fn reads_attachments(&self) -> bool {
+        self.pipeline.reads_attachments()
+    }
+
+    /// The draw's command: the pipeline's plan for these tables, its shaders, bindings and state.
+    pub(crate) fn bind(&self) -> Result<DrawCmd, Error> {
+        let p = &self.pipeline;
+        let device = &self.device;
+        let primitive = self.primitive;
+        let call = &self.call;
+        let indices = self.indices.as_ref();
         let mut state = BindState::default();
         state.stages.insert(Stage::Vertex, self.vertex.facts());
         state.stages.insert(Stage::Fragment, self.fragment.facts());
@@ -919,8 +1101,8 @@ impl RenderCommandEncoder {
         }
         state.primitive_type = Some(primitive);
         // the pipeline's compile this binding runs: the base, or a variant compiled for it
-        let (v, plan) = p.settle(&state.shape())?;
-        let c = plan.instantiate_draw(&state, &call)?;
+        let (v, plan) = p.settle(&state)?;
+        let c = plan.instantiate_draw(&state, call)?;
         if !c.descriptor_bytes.is_empty() || !c.root_tables.is_empty() {
             return Err(not_yet("argument buffers and handle tables (descriptor bytes)"));
         }
@@ -937,14 +1119,14 @@ impl RenderCommandEncoder {
         if let Some(s) = &c.specialization {
             spec = spec_merge(&spec, &spec_of(s));
         }
-        let vs = v.vs.shader(&device, &spec)?;
-        let fs = fs_program.shader(&device, &spec)?;
+        let vs = v.vs.shader(device, &spec)?;
+        let fs = fs_program.shader(device, &spec)?;
         let mut used = Vec::new();
         let stages = [
             StageRef { program: &v.vs, metal: Stage::Vertex, table: &self.vertex },
             StageRef { program: fs_program, metal: Stage::Fragment, table: &self.fragment },
         ];
-        let binds = resolve(&device, &stages, &plan, &c.descriptor_ranges, Some(&self.attachments), &mut used)?;
+        let binds = resolve(device, &stages, &plan, &c.descriptor_ranges, Some(&self.attachments), &mut used)?;
         let push = push_block(&c.push_constants);
 
         // vertex input: elements in the vertex stage's input order
@@ -1059,20 +1241,16 @@ impl RenderCommandEncoder {
                                            vertex_offset, first_instance } => {
                 let b = indices.ok_or_else(|| invalid("an indexed draw without indices"))?;
                 let size = if index_type == vk::IndexType::UINT16 { 2 } else { 4 };
-                used.push(b.0.id);
-                no_copy_buffer(b, &mut self.core.no_copy);
                 let offset = index_buffer_offset + first_index as u64 * size as u64;
                 (0, index_count, first_instance, instance_count, Some((b.0.clone(), size, offset)), vertex_offset)
             }
             other => return Err(not_yet(format!("draw command {other:?}"))),
         };
 
-        self.vertex.used(&mut self.core.used);
-        self.fragment.used(&mut self.core.used);
-        self.core.used.extend(used);
-        no_copy_of(&self.vertex, &mut self.core.no_copy);
-        no_copy_of(&self.fragment, &mut self.core.no_copy);
-        self.core.cmds.push(Cmd::Draw(Box::new(DrawCmd {
+        if !g.input_attachments.is_empty() {
+            crate::stats::S.barrier_draws.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(DrawCmd {
             vs,
             fs,
             binds,
@@ -1098,17 +1276,7 @@ impl RenderCommandEncoder {
             index,
             base_vertex,
             texture_barrier: !g.input_attachments.is_empty(),
-        })));
-        Ok(())
-    }
-
-    pub fn end_encoding(mut self) -> Result<(), Error> {
-        self.core.cmds.push(Cmd::EndPass);
-        for r in std::mem::take(&mut self.resolves) {
-            self.core.cmds.push(Cmd::Resolve(Box::new(r)));
-        }
-        self.core.end();
-        Ok(())
+        })
     }
 }
 

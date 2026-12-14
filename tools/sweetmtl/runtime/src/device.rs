@@ -260,9 +260,13 @@ pub(crate) fn trace_enabled() -> bool {
 }
 
 pub(crate) fn trace(line: std::fmt::Arguments) {
-    if !trace_enabled() {
-        return;
+    if trace_enabled() {
+        log(line);
     }
+}
+
+/// A line on stderr whether tracing is on or not (the statistics line).
+pub(crate) fn log(line: std::fmt::Arguments) {
     let text = format!("sweetmtl: {line}\n");
     eprint!("{text}");
     #[cfg(target_os = "ios")]
@@ -290,6 +294,21 @@ fn stderr_is_dev_null() -> bool {
                 && err.st_rdev == null.st_rdev
         }
     })
+}
+
+/// The calling thread works for the frame a UI thread is waiting on (a queue's thread, the
+/// completion thread): the caller's class, user-interactive, in place of a new thread's default.
+/// At the default, any daemon's work came before a frame's replay.
+pub(crate) fn frame_thread() {
+    #[cfg(target_vendor = "apple")]
+    {
+        unsafe extern "C" {
+            fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
+        }
+        const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
+        // SAFETY: a plain call on the current thread.
+        unsafe { pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0) };
+    }
 }
 
 /// A process-unique id for a resource (never reused).

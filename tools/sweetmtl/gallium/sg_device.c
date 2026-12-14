@@ -178,6 +178,10 @@ sg_device_of_screen(struct pipe_screen *screen, int fd, bool freedreno, uint32_t
    dev->pipe = pipe;
    dev->fd = fd;
    dev->freedreno = freedreno;
+   if (getenv("SG_EXPERIMENT"))
+      dev->experiment = (unsigned)atoi(getenv("SG_EXPERIMENT"));
+   if (getenv("SG_MAX_SAMPLES"))
+      dev->max_samples = (unsigned)atoi(getenv("SG_MAX_SAMPLES"));
    dev->next_fake_iova = 0x100000000ull;
    dev->gpu_id = gpu_id;
    snprintf(dev->name, sizeof(dev->name), "%s", screen->get_name(screen));
@@ -316,6 +320,11 @@ sg_ctx_flush(struct sg_device *dev)
       sg_set_error("flush gave no fence");
       return NULL;
    }
+   /* freedreno keeps a flushed submit back until someone waits for its fence (to merge it with
+    * the next). The runtime calls a command buffer scheduled after this, and a client presents
+    * its drawable then: the submit has to be in the kernel's ring before the compositor's that
+    * samples the drawable. A wait of no time sends it. */
+   dev->screen->fence_finish(dev->screen, NULL, fence, 0);
    struct sg_fence *f = calloc(1, sizeof(*f));
    f->fence = fence;
    /* the visibility queries ended so far are this submission's */

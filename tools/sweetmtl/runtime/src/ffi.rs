@@ -385,6 +385,8 @@ unsafe extern "C" {
                             vk_format: u32, level: u32, first_layer: u32, last_layer: u32, offset: u64, size: u64,
                             writable: bool);
     pub fn sg_ctx_reset_bindings(dev: *mut sg_device);
+    pub fn sg_ctx_begin_bindings(dev: *mut sg_device);
+    pub fn sg_ctx_end_bindings(dev: *mut sg_device);
     pub fn sg_ctx_dispatch(dev: *mut sg_device, cs: *mut sg_shader, grid: *const u32, shared_bytes: u32) -> bool;
     pub fn sg_ctx_begin_pass(dev: *mut sg_device, pass: *const sg_pass) -> bool;
     pub fn sg_ctx_end_pass(dev: *mut sg_device);

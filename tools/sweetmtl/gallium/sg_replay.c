@@ -13,6 +13,7 @@
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 #include "sg_priv.h"
 
@@ -30,6 +31,20 @@
 #define SG_MAX_SAMPLERS 16
 #define SG_MAX_IMAGES 24
 
+/* Slot `slot` of a class now holds something (or nothing): its bit in what is bound, and no
+ * longer stale either way. */
+static inline void
+sg_mark(uint32_t *bound, uint32_t *stale, uint32_t slot, bool set)
+{
+   if (slot >= 32)
+      return;
+   if (set)
+      *bound |= 1u << slot;
+   else
+      *bound &= ~(1u << slot);
+   *stale &= ~(1u << slot);
+}
+
 void
 sg_ctx_set_push(struct sg_device *dev, uint32_t stage, const void *bytes, uint32_t size)
 {
@@ -46,6 +61,7 @@ sg_ctx_set_push(struct sg_device *dev, uint32_t stage, const void *bytes, uint32
       .user_buffer = dev->push[stage],
    };
    dev->pipe->set_constant_buffer(dev->pipe, sg_mesa_stage(stage), 0, size ? &cb : NULL);
+   sg_mark(&dev->bound[stage].ubos, &dev->stale[stage].ubos, 0, size != 0);
 }
 
 void
@@ -58,6 +74,8 @@ sg_ctx_set_ubo(struct sg_device *dev, uint32_t stage, uint32_t slot, struct sg_b
       .buffer_size = size,
    };
    dev->pipe->set_constant_buffer(dev->pipe, sg_mesa_stage(stage), slot, buf ? &cb : NULL);
+   if (stage <= SG_COMPUTE)
+      sg_mark(&dev->bound[stage].ubos, &dev->stale[stage].ubos, slot, buf != NULL);
 }
 
 void
@@ -71,6 +89,8 @@ sg_ctx_set_ssbo(struct sg_device *dev, uint32_t stage, uint32_t slot, struct sg_
    };
    dev->pipe->set_shader_buffers(dev->pipe, sg_mesa_stage(stage), slot, 1, buf ? &sb : NULL,
                                  writable ? 1 : 0);
+   if (stage <= SG_COMPUTE)
+      sg_mark(&dev->bound[stage].ssbos, &dev->stale[stage].ssbos, slot, buf != NULL);
 }
 
 void
@@ -78,6 +98,8 @@ sg_ctx_set_view(struct sg_device *dev, uint32_t stage, uint32_t slot, struct sg_
 {
    struct pipe_sampler_view *v = view ? view->view : NULL;
    dev->pipe->set_sampler_views(dev->pipe, sg_mesa_stage(stage), slot, 1, 0, &v);
+   if (stage <= SG_COMPUTE)
+      sg_mark(&dev->bound[stage].views, &dev->stale[stage].views, slot, v != NULL);
 }
 
 void
@@ -86,6 +108,8 @@ sg_ctx_set_sampler(struct sg_device *dev, uint32_t stage, uint32_t slot,
 {
    void *s = sampler ? sampler->cso : NULL;
    dev->pipe->bind_sampler_states(dev->pipe, sg_mesa_stage(stage), slot, 1, &s);
+   if (stage <= SG_COMPUTE)
+      sg_mark(&dev->bound[stage].samplers, &dev->stale[stage].samplers, slot, s != NULL);
 }
 
 void
@@ -93,6 +117,8 @@ sg_ctx_set_image(struct sg_device *dev, uint32_t stage, uint32_t slot, struct sg
                  struct sg_buffer *buf, uint32_t vk_format, uint32_t level, uint32_t first_layer,
                  uint32_t last_layer, uint64_t offset, uint64_t size, bool writable)
 {
+   if (stage <= SG_COMPUTE)
+      sg_mark(&dev->bound[stage].images, &dev->stale[stage].images, slot, tex || buf);
    if (!tex && !buf) {
       dev->pipe->set_shader_images(dev->pipe, sg_mesa_stage(stage), slot, 0, 1, NULL);
       return;
@@ -114,22 +140,76 @@ sg_ctx_set_image(struct sg_device *dev, uint32_t stage, uint32_t slot, struct sg
    dev->pipe->set_shader_images(dev->pipe, sg_mesa_stage(stage), slot, 1, 0, &iv);
 }
 
+/* Unbinds the slots of `m` in stage `stage`. */
+static void
+sg_unbind(struct sg_device *dev, uint32_t stage, const struct sg_bound *m)
+{
+   struct pipe_context *p = dev->pipe;
+   mesa_shader_stage s = sg_mesa_stage(stage);
+   void *null_sampler = NULL;
+   struct pipe_sampler_view *null_view = NULL;
+   struct sg_bound u = *m;
+   while (u.ubos) {
+      unsigned i = (unsigned)ffs((int)u.ubos) - 1;
+      u.ubos &= ~(1u << i);
+      p->set_constant_buffer(p, s, i, NULL);
+   }
+   while (u.ssbos) {
+      unsigned i = (unsigned)ffs((int)u.ssbos) - 1;
+      u.ssbos &= ~(1u << i);
+      p->set_shader_buffers(p, s, i, 1, NULL, 0);
+   }
+   while (u.images) {
+      unsigned i = (unsigned)ffs((int)u.images) - 1;
+      u.images &= ~(1u << i);
+      p->set_shader_images(p, s, i, 0, 1, NULL);
+   }
+   while (u.views) {
+      unsigned i = (unsigned)ffs((int)u.views) - 1;
+      u.views &= ~(1u << i);
+      p->set_sampler_views(p, s, i, 1, 0, &null_view);
+   }
+   while (u.samplers) {
+      unsigned i = (unsigned)ffs((int)u.samplers) - 1;
+      u.samplers &= ~(1u << i);
+      p->bind_sampler_states(p, s, i, 1, &null_sampler);
+   }
+   dev->bound[stage].ubos &= ~m->ubos;
+   dev->bound[stage].ssbos &= ~m->ssbos;
+   dev->bound[stage].images &= ~m->images;
+   dev->bound[stage].views &= ~m->views;
+   dev->bound[stage].samplers &= ~m->samplers;
+}
+
+/* Nothing stays bound (only what sg_ctx_set_* bound is: the context starts with nothing). */
 void
 sg_ctx_reset_bindings(struct sg_device *dev)
 {
-   struct pipe_context *p = dev->pipe;
-   void *nulls[SG_MAX_SAMPLERS] = {0};
    for (uint32_t stage = SG_VERTEX; stage <= SG_COMPUTE; stage++) {
-      mesa_shader_stage s = sg_mesa_stage(stage);
-      for (unsigned i = 0; i < SG_MAX_UBOS; i++)
-         p->set_constant_buffer(p, s, i, NULL);
-      /* a5xx has no vertex-stage shader buffers or images to unbind */
-      if (stage != SG_VERTEX) {
-         p->set_shader_buffers(p, s, 0, SG_MAX_SSBOS, NULL, 0);
-         p->set_shader_images(p, s, 0, 0, SG_MAX_IMAGES, NULL);
-      }
-      p->set_sampler_views(p, s, 0, 0, SG_MAX_VIEWS, NULL);
-      p->bind_sampler_states(p, s, 0, SG_MAX_SAMPLERS, nulls);
+      struct sg_bound all = dev->bound[stage];
+      sg_unbind(dev, stage, &all);
+      memset(&dev->stale[stage], 0, sizeof(dev->stale[stage]));
+   }
+}
+
+/* A command's bindings replace those of the one before it: between these two calls the
+ * runtime binds what the command uses, and what was bound before and was not bound again is
+ * unbound at the end. The same as sg_ctx_reset_bindings before the command's own bindings,
+ * without unbinding and binding again what both commands use. */
+void
+sg_ctx_begin_bindings(struct sg_device *dev)
+{
+   memcpy(dev->stale, dev->bound, sizeof(dev->stale));
+}
+
+void
+sg_ctx_end_bindings(struct sg_device *dev)
+{
+   for (uint32_t stage = SG_VERTEX; stage <= SG_COMPUTE; stage++) {
+      struct sg_bound left = dev->stale[stage];
+      if (left.ubos | left.ssbos | left.images | left.views | left.samplers)
+         sg_unbind(dev, stage, &left);
+      memset(&dev->stale[stage], 0, sizeof(dev->stale[stage]));
    }
 }
 
@@ -198,7 +278,7 @@ sg_ctx_begin_pass(struct sg_device *dev, const struct sg_pass *pass)
    fb.width = pass->width;
    fb.height = pass->height;
    fb.layers = pass->layers ? pass->layers : 1;
-   fb.samples = pass->samples > 1 ? pass->samples : 0;
+   fb.samples = sg_samples(dev, pass->samples);
    for (int i = 0; i < 8; i++) {
       if (!pass->color[i].tex)
          continue;
@@ -218,6 +298,7 @@ sg_ctx_begin_pass(struct sg_device *dev, const struct sg_pass *pass)
    cso_set_framebuffer(dev->cso, &fb);
    sg_vis_drop(dev);
    dev->in_pass = true;
+   dev->last_valid = false;
 
    for (int i = 0; i < 8; i++) {
       const struct sg_attachment *a = &pass->color[i];
@@ -325,6 +406,8 @@ sg_ctx_resolve(struct sg_device *dev, const struct sg_resolve *r)
       sg_set_error("a multisample resolve inside a render pass");
       return false;
    }
+   if (dev->experiment & 4)
+      return true;
    if (!r->src || !r->dst || r->src->res == r->dst->res) {
       sg_set_error("a multisample resolve needs two textures");
       return false;
@@ -518,6 +601,8 @@ sg_ctx_draw(struct sg_device *dev, const struct sg_draw *d)
    if (!make_blend(d, &blend) || !make_dsa(d->depth_stencil, &dsa))
       return false;
    make_raster(d->raster, &rs);
+   if (d->raster && !sg_samples(dev, d->raster->samples))
+      rs.multisample = 0;
 
    struct cso_velems_state ve;
    memset(&ve, 0, sizeof(ve));
@@ -540,17 +625,30 @@ sg_ctx_draw(struct sg_device *dev, const struct sg_draw *d)
       ve.velems[i].instance_divisor = e->divisor;
    }
 
-   if (d->texture_barrier && dev->pipe->texture_barrier)
+   if (dev->experiment & 8)
+      return true;
+   if (d->texture_barrier && dev->pipe->texture_barrier && !(dev->experiment & 1))
       dev->pipe->texture_barrier(dev->pipe, PIPE_TEXTURE_BARRIER_SAMPLER);
 
    cso_set_vertex_shader_handle(dev->cso, d->vs->cso);
    cso_set_fragment_shader_handle(dev->cso, d->fs->cso);
-   cso_set_blend(dev->cso, &blend);
+   bool same = dev->last_valid;
+   if (!same || memcmp(&blend, &dev->last_blend, sizeof(blend))) {
+      cso_set_blend(dev->cso, &blend);
+      dev->last_blend = blend;
+   }
    struct pipe_blend_color bc;
    memcpy(bc.color, d->blend_color, sizeof(bc.color));
    dev->pipe->set_blend_color(dev->pipe, &bc);
-   cso_set_rasterizer(dev->cso, &rs);
-   cso_set_depth_stencil_alpha(dev->cso, &dsa);
+   if (!same || memcmp(&rs, &dev->last_rs, sizeof(rs))) {
+      cso_set_rasterizer(dev->cso, &rs);
+      dev->last_rs = rs;
+   }
+   if (!same || memcmp(&dsa, &dev->last_dsa, sizeof(dsa))) {
+      cso_set_depth_stencil_alpha(dev->cso, &dsa);
+      dev->last_dsa = dsa;
+   }
+   dev->last_valid = true;
    struct pipe_stencil_ref ref;
    ref.ref_value[0] = (uint8_t)d->stencil_ref[0];
    ref.ref_value[1] = (uint8_t)d->stencil_ref[1];
@@ -578,6 +676,10 @@ sg_ctx_draw(struct sg_device *dev, const struct sg_draw *d)
       .maxx = d->scissor[0] + d->scissor[2],
       .maxy = d->scissor[1] + d->scissor[3],
    };
+   if (dev->experiment & 2) {
+      sc.maxx = MIN2(sc.maxx, sc.minx + 8);
+      sc.maxy = MIN2(sc.maxy, sc.miny + 8);
+   }
    dev->pipe->set_scissor_states(dev->pipe, 0, 1, &sc);
 
    cso_set_vertex_elements(dev->cso, &ve);

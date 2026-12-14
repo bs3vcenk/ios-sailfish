@@ -17,6 +17,7 @@ use crate::pipeline::Shader;
 use crate::resource::{Buffer, BufferInner, ResourceRef, SgTexture};
 use crate::sync::{EventInner, EventRef, FenceInner};
 use std::collections::HashSet;
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -91,12 +92,130 @@ pub(crate) struct ResolveCmd {
     pub(crate) aspects: u32,
 }
 
+/// A recorded draw on its way to its command: the encoder's snapshot until the queue's thread has
+/// run the binder on it, then the draw or the binder's refusal.
+pub(crate) struct Deferred(Mutex<DeferredState>);
+
+enum DeferredState {
+    Pending(Box<crate::encoder::PendingDraw>),
+    Ready(Arc<DrawCmd>),
+    Failed(String),
+}
+
+impl Deferred {
+    pub(crate) fn new(draw: crate::encoder::PendingDraw) -> Arc<Deferred> {
+        Arc::new(Deferred(Mutex::new(DeferredState::Pending(Box::new(draw)))))
+    }
+
+    /// Makes the draw's command, once: an earlier draw's whose every input was the same, or the
+    /// binder's. The refusal, if it refused.
+    fn settle(&self, cache: &mut BindCache) -> Option<String> {
+        let mut s = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        if matches!(&*s, DeferredState::Pending(_)) {
+            let DeferredState::Pending(draw) = std::mem::replace(&mut *s, DeferredState::Failed(String::new())) else {
+                unreachable!()
+            };
+            *s = match cache.bind(draw) {
+                Ok(cmd) => DeferredState::Ready(cmd),
+                Err(e) => DeferredState::Failed(e.to_string()),
+            };
+        }
+        match &*s {
+            DeferredState::Failed(e) => Some(e.clone()),
+            _ => None,
+        }
+    }
+}
+
+/// The commands of recent draws by everything the binder made them from (`PendingDraw::key`): a
+/// frame mostly repeats the draws of the frame before it (the same pipelines, buffers at the same
+/// offsets, textures and state), and the binder's work for one, about 0.1 ms on this phone, is a
+/// pure function of them. One per queue, used by its thread only.
+///
+/// An entry keeps its draw's snapshot, and with it every object the key names by address, so no
+/// address in a key can come to mean another object while the entry is there. That also keeps
+/// those objects' memory: entries not used by the last `BIND_CACHE_FRAMES` command buffers with a
+/// pass go, and all of them when the queue has had nothing to do for a second.
+///
+/// `SWEETMTL_BIND_CACHE=0` turns it off (every draw goes through the binder), to tell a fault of
+/// the cache from one of the binder.
+#[derive(Default)]
+pub(crate) struct BindCache {
+    entries: std::collections::HashMap<u64, BindEntry>,
+    frame: u64,
+}
+
+struct BindEntry {
+    key: Vec<u64>,
+    #[allow(dead_code)] // held: what the key's addresses point at
+    draw: Box<crate::encoder::PendingDraw>,
+    cmd: Arc<DrawCmd>,
+    used: u64,
+}
+
+const BIND_CACHE_FRAMES: u64 = 4;
+const BIND_CACHE_ENTRIES: usize = 8192;
+
+fn key_hash(key: &[u64]) -> u64 {
+    // FxHash's mix: fast, and good enough over addresses and small numbers
+    key.iter().fold(key.len() as u64, |h, &w| (h.rotate_left(5) ^ w).wrapping_mul(0x517c_c1b7_2722_0a95))
+}
+
+impl BindCache {
+    fn bind(&mut self, draw: Box<crate::encoder::PendingDraw>) -> Result<Arc<DrawCmd>, Error> {
+        let _timed = crate::stats::timed(&crate::stats::S.bind_ns);
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let on = *ON.get_or_init(|| std::env::var_os("SWEETMTL_BIND_CACHE").is_none_or(|v| v != "0"));
+        let Some(key) = draw.key().filter(|_| on) else {
+            return draw.bind().map(Arc::new);
+        };
+        let hash = key_hash(&key);
+        if let Some(e) = self.entries.get_mut(&hash) {
+            if e.key == key {
+                e.used = self.frame;
+                crate::stats::S.bind_hits.fetch_add(1, Relaxed);
+                if e.cmd.texture_barrier {
+                    crate::stats::S.barrier_draws.fetch_add(1, Relaxed);
+                }
+                return Ok(e.cmd.clone());
+            }
+        }
+        let cmd = Arc::new(draw.bind()?);
+        // a command that reads the pass's attachments though its key does not name them (the
+        // pipeline's base compile reads none, the variant bound does): not kept
+        if cmd.texture_barrier && !draw.reads_attachments() {
+            return Ok(cmd);
+        }
+        if self.entries.len() >= BIND_CACHE_ENTRIES {
+            self.entries.clear();
+        }
+        self.entries.insert(hash, BindEntry { key, draw, cmd: cmd.clone(), used: self.frame });
+        Ok(cmd)
+    }
+
+    /// A command buffer with a pass ran: the entries its last few predecessors did not use go.
+    fn frame_done(&mut self) {
+        self.frame += 1;
+        let oldest = self.frame.saturating_sub(BIND_CACHE_FRAMES);
+        self.entries.retain(|_, e| e.used >= oldest);
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
 pub(crate) enum Cmd {
     Dispatch { binds: Vec<Bind>, regions: Vec<DispatchRegion>, shared: u32 },
+    /// a draw recorded by a render encoder
+    Deferred(Arc<Deferred>),
     BeginPass(Box<PassCmd>),
     /// `setVisibilityResultMode:offset:` (0 disabled, 1 boolean, 2 counting) into the pass's visibility buffer
     Visibility { buffer: Option<Arc<BufferInner>>, offset: u64, mode: u32 },
-    Draw(Box<DrawCmd>),
     EndPass,
     Resolve(Box<ResolveCmd>),
     CopyBuffer { src: Arc<BufferInner>, src_offset: u64, dst: Arc<BufferInner>, dst_offset: u64, size: u64 },
@@ -140,6 +259,61 @@ pub(crate) enum Cmd {
     WaitFence(Arc<FenceInner>, u64),
 }
 
+/// Replays one draw into the locked context.
+///
+/// # Safety
+/// The device lock is held (`sg` is its context); `d` keeps every handle alive.
+unsafe fn replay_draw(sg: *mut ffi::sg_device, d: &DrawCmd) -> Result<(), String> {
+    // SAFETY: the caller's.
+    unsafe {
+            // what the draw before bound and this one does not is unbound at the end
+            ffi::sg_ctx_begin_bindings(sg);
+            apply(sg, &d.binds);
+            for stage in [ffi::SG_VERTEX, ffi::SG_FRAGMENT] {
+                ffi::sg_ctx_set_push(sg, stage, d.push.as_ptr() as *const _, d.push.len() as u32);
+            }
+            ffi::sg_ctx_end_bindings(sg);
+            let vbs: Vec<*mut ffi::sg_buffer> =
+                d.vertex_buffers.iter().map(|b| b.as_ref().map_or(std::ptr::null_mut(), |b| b.sg.sg)).collect();
+            let (index_buffer, index_size, index_offset) =
+                d.index.as_ref().map_or((std::ptr::null_mut(), 0, 0), |(b, s, o)| (b.sg.sg, *s, *o));
+            let draw = ffi::sg_draw {
+                vs: d.vs.sg,
+                fs: d.fs.sg,
+                blend: d.blend.as_ptr(),
+                blend_count: d.blend.len() as u32,
+                alpha_to_coverage: d.alpha_to_coverage as u32,
+                alpha_to_one: d.alpha_to_one as u32,
+                blend_color: d.blend_color,
+                raster: &d.raster,
+                depth_stencil: d.depth_stencil.as_ref().map_or(std::ptr::null(), |p| p as *const _),
+                stencil_ref: d.stencil_ref,
+                viewport: d.viewport,
+                scissor: d.scissor,
+                elements: d.elements.as_ptr(),
+                element_count: d.elements.len() as u32,
+                vertex_buffers: vbs.as_ptr(),
+                vertex_offsets: d.vertex_offsets.as_ptr(),
+                vertex_buffer_count: vbs.len() as u32,
+                primitive: d.primitive,
+                primitive_restart: d.primitive_restart as u32,
+                first_vertex: d.first_vertex,
+                vertex_count: d.count,
+                first_instance: d.first_instance,
+                instance_count: d.instances,
+                index_size,
+                index_buffer,
+                index_offset,
+                base_vertex: d.base_vertex,
+                texture_barrier: d.texture_barrier as u32,
+            };
+            if !ffi::sg_ctx_draw(sg, &draw) {
+                return Err(format!("draw: {}", ffi::last_error()));
+            }
+    }
+    Ok(())
+}
+
 /// Replays one command into the locked context.
 fn replay(lock: &GpuLock, cmd: &Cmd) -> Result<(), String> {
     let sg = lock.sg();
@@ -162,50 +336,11 @@ fn replay(lock: &GpuLock, cmd: &Cmd) -> Result<(), String> {
                     return Err(fail("render pass"));
                 }
             }
-            Cmd::Draw(d) => {
-                ffi::sg_ctx_reset_bindings(sg);
-                apply(sg, &d.binds);
-                for stage in [ffi::SG_VERTEX, ffi::SG_FRAGMENT] {
-                    ffi::sg_ctx_set_push(sg, stage, d.push.as_ptr() as *const _, d.push.len() as u32);
-                }
-                let vbs: Vec<*mut ffi::sg_buffer> =
-                    d.vertex_buffers.iter().map(|b| b.as_ref().map_or(std::ptr::null_mut(), |b| b.sg.sg)).collect();
-                let (index_buffer, index_size, index_offset) =
-                    d.index.as_ref().map_or((std::ptr::null_mut(), 0, 0), |(b, s, o)| (b.sg.sg, *s, *o));
-                let draw = ffi::sg_draw {
-                    vs: d.vs.sg,
-                    fs: d.fs.sg,
-                    blend: d.blend.as_ptr(),
-                    blend_count: d.blend.len() as u32,
-                    alpha_to_coverage: d.alpha_to_coverage as u32,
-                    alpha_to_one: d.alpha_to_one as u32,
-                    blend_color: d.blend_color,
-                    raster: &d.raster,
-                    depth_stencil: d.depth_stencil.as_ref().map_or(std::ptr::null(), |p| p as *const _),
-                    stencil_ref: d.stencil_ref,
-                    viewport: d.viewport,
-                    scissor: d.scissor,
-                    elements: d.elements.as_ptr(),
-                    element_count: d.elements.len() as u32,
-                    vertex_buffers: vbs.as_ptr(),
-                    vertex_offsets: d.vertex_offsets.as_ptr(),
-                    vertex_buffer_count: vbs.len() as u32,
-                    primitive: d.primitive,
-                    primitive_restart: d.primitive_restart as u32,
-                    first_vertex: d.first_vertex,
-                    vertex_count: d.count,
-                    first_instance: d.first_instance,
-                    instance_count: d.instances,
-                    index_size,
-                    index_buffer,
-                    index_offset,
-                    base_vertex: d.base_vertex,
-                    texture_barrier: d.texture_barrier as u32,
-                };
-                if !ffi::sg_ctx_draw(sg, &draw) {
-                    return Err(fail("draw"));
-                }
-            }
+            Cmd::Deferred(d) => match &*d.0.lock().unwrap_or_else(|p| p.into_inner()) {
+                DeferredState::Ready(d) => replay_draw(sg, d)?,
+                DeferredState::Failed(e) => return Err(format!("draw: {e}")),
+                DeferredState::Pending(_) => return Err("draw: replayed before its bindings were made".into()),
+            },
             Cmd::Visibility { buffer, offset, mode } => {
                 let buf = buffer.as_ref().map_or(std::ptr::null_mut(), |b| b.sg.sg);
                 if !ffi::sg_ctx_visibility(sg, buf, *offset, *mode) {
@@ -308,9 +443,11 @@ impl Completion {
 }
 
 fn completion_thread(gpu: Arc<Gpu>, rx: Receiver<CompletionJob>) {
+    crate::device::frame_thread();
     for job in rx {
         let began = Instant::now();
         let mut timed_out = false;
+        let waiting = crate::stats::timed(&crate::stats::S.fence_ns);
         // SAFETY: a fence from sg_ctx_flush, waited on and freed here only.
         unsafe {
             loop {
@@ -330,12 +467,14 @@ fn completion_thread(gpu: Arc<Gpu>, rx: Receiver<CompletionJob>) {
             }
             ffi::sg_fence_free(gpu.sg, job.fence.0);
         }
+        drop(waiting);
         for action in job.actions {
             match action {
                 Action::Signal(event, value) => event.set(value),
                 Action::Complete(cb) => cb.complete(timed_out),
             }
         }
+        crate::stats::report();
     }
 }
 
@@ -372,6 +511,9 @@ pub(crate) struct CbState {
     /// No-copy buffers the commands use (shadowed: copied in before, out after).
     pub(crate) no_copy: Vec<Buffer>,
     times: (f64, f64),
+    /// stats.rs: when it was committed, and whether it holds a render pass
+    committed_ns: u64,
+    frame: bool,
     /// The upload arena of set*Bytes: chunks and the next free offset of the last.
     pub(crate) arena: Vec<Buffer>,
     pub(crate) arena_used: u64,
@@ -408,6 +550,9 @@ impl CbInner {
             }
             s.status = if s.error.is_some() { CommandBufferStatus::Error } else { CommandBufferStatus::Completed };
             s.times.1 = host_seconds();
+            if s.frame {
+                crate::stats::S.latency_ns.fetch_add(crate::stats::now_ns().saturating_sub(s.committed_ns), Relaxed);
+            }
             if crate::device::trace_enabled() {
                 let st = self.device.gallium_stats();
                 crate::device::trace(format_args!(
@@ -552,9 +697,17 @@ impl CommandBuffer {
                 }
             }
             s.status = CommandBufferStatus::Committed;
+            s.committed_ns = crate::stats::now_ns();
         }
         let tx = self.0.queue.tx.lock().unwrap_or_else(|p| p.into_inner());
-        tx.send(self.0.clone()).map_err(|_| Error::Gallium("the queue's thread has ended".into()))
+        tx.send(Work::Run(self.0.clone())).map_err(|_| Error::Gallium("the queue's thread has ended".into()))
+    }
+
+    /// Hands a recorded draw to the queue's thread for its bindings.
+    pub(crate) fn defer(&self, draw: &Arc<Deferred>) {
+        let tx = self.0.queue.tx.lock().unwrap_or_else(|p| p.into_inner());
+        // a thread that has ended: the draw is bound when its command buffer fails to commit, never
+        let _ = tx.send(Work::Bind(draw.clone()));
     }
 
     fn wait_for(&self, done: impl Fn(CommandBufferStatus) -> bool, timeout: Option<Duration>) -> Result<(), Error> {
@@ -579,6 +732,7 @@ impl CommandBuffer {
     }
 
     pub fn wait_until_completed(&self) -> Result<(), Error> {
+        let _timed = crate::stats::timed(&crate::stats::S.wait_completed_ns);
         self.wait_for(|s| matches!(s, CommandBufferStatus::Completed | CommandBufferStatus::Error), None)
     }
 
@@ -587,6 +741,7 @@ impl CommandBuffer {
     }
 
     pub fn wait_until_scheduled(&self) -> Result<(), Error> {
+        let _timed = crate::stats::timed(&crate::stats::S.wait_scheduled_ns);
         self.wait_for(
             |s| matches!(s, CommandBufferStatus::Scheduled | CommandBufferStatus::Completed | CommandBufferStatus::Error),
             None,
@@ -641,9 +796,16 @@ impl CommandBuffer {
 
 // ---- queues ----
 
+/// What a queue's thread is sent: a recorded draw to run the binder on, or a committed command
+/// buffer to replay. One channel, so a command buffer's draws are bound before it runs.
+enum Work {
+    Bind(Arc<Deferred>),
+    Run(Arc<CbInner>),
+}
+
 pub(crate) struct QueueInner {
     device: Device,
-    tx: Mutex<Sender<Arc<CbInner>>>,
+    tx: Mutex<Sender<Work>>,
 }
 
 /// `MTLCommandQueue`: command buffers run in commit order on the queue's thread.
@@ -652,13 +814,29 @@ pub struct CommandQueue(Arc<QueueInner>);
 
 impl Device {
     pub fn new_command_queue(&self) -> Result<CommandQueue, Error> {
-        let (tx, rx) = channel::<Arc<CbInner>>();
+        let (tx, rx) = channel::<Work>();
         let device = self.clone();
         std::thread::Builder::new()
             .name("sweetmtl-queue".into())
             .spawn(move || {
-                for cb in rx {
-                    run(&device, &cb);
+                crate::device::frame_thread();
+                let mut cache = BindCache::default();
+                loop {
+                    // with draws in the cache, a second without work empties it (they let go of
+                    // their buffers and textures); with none, the thread sleeps until there is work
+                    let work = if cache.is_empty() {
+                        rx.recv().map_err(|_| std::sync::mpsc::RecvTimeoutError::Disconnected)
+                    } else {
+                        rx.recv_timeout(Duration::from_secs(1))
+                    };
+                    match work {
+                        Ok(Work::Bind(draw)) => {
+                            draw.settle(&mut cache);
+                        }
+                        Ok(Work::Run(cb)) => run(&device, &cb, &mut cache),
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => cache.clear(),
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
                 }
             })
             .map_err(|e| Error::Gallium(format!("queue thread: {e}")))?;
@@ -681,6 +859,8 @@ impl CommandQueue {
                 used: HashSet::new(),
                 no_copy: Vec::new(),
                 times: (0.0, 0.0),
+                committed_ns: 0,
+                frame: false,
                 arena: Vec::new(),
                 arena_used: 0,
             }),
@@ -694,15 +874,37 @@ impl CommandQueue {
 }
 
 /// Replays and submits one committed command buffer (the queue's thread).
-fn run(device: &Device, cb: &Arc<CbInner>) {
+fn run(device: &Device, cb: &Arc<CbInner>, cache: &mut BindCache) {
     let (cmds, no_copy) = {
         let mut s = cb.state.lock().unwrap_or_else(|p| p.into_inner());
         s.times.0 = host_seconds();
+        s.frame = s.cmds.iter().any(|c| matches!(c, Cmd::BeginPass(_)));
+        let kind = if s.frame {
+            &crate::stats::S.frames
+        } else if s.cmds.is_empty() {
+            &crate::stats::S.empty
+        } else {
+            &crate::stats::S.other
+        };
+        kind.fetch_add(1, Relaxed);
+        crate::stats::S.queued_ns.fetch_add(crate::stats::now_ns().saturating_sub(s.committed_ns), Relaxed);
         (std::mem::take(&mut s.cmds), s.no_copy.clone())
     };
+    let replaying = crate::stats::timed(&crate::stats::S.replay_ns);
     let gpu = device.gpu().clone();
     let completion = &device.0.completion;
-    let mut error: Option<String> = None;
+    // A draw the binder refused: nothing of the command buffer is replayed, as when the encoder
+    // refused it (its waits and signals still run, so nothing else stalls behind it).
+    let mut error: Option<String> = cmds.iter().find_map(|c| match c {
+        Cmd::Deferred(d) => d.settle(cache).map(|e| format!("draw: {e}")),
+        _ => None,
+    });
+    if cmds.iter().any(|c| matches!(c, Cmd::BeginPass(_))) {
+        cache.frame_done();
+    }
+    if let Some(e) = &error {
+        crate::device::log(format_args!("command buffer refused: {e}"));
+    }
     let mut lock = Some(gpu.lock());
     // the pages of no-copy buffers into their shadows, once earlier GPU work is done
     for b in &no_copy {
@@ -772,6 +974,7 @@ fn run(device: &Device, cb: &Arc<CbInner>) {
     // SAFETY: lock held.
     let fence = unsafe { ffi::sg_ctx_flush(lock.as_ref().unwrap().sg()) };
     drop(lock);
+    drop(replaying);
     let scheduled = {
         let mut s = cb.state.lock().unwrap_or_else(|p| p.into_inner());
         s.cmds = cmds;

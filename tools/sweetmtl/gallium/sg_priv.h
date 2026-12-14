@@ -38,6 +38,12 @@ struct sg_device {
    simple_mtx_t lock;
    struct sg_stats stats;
    bool in_pass;
+   /* SG_MAX_SAMPLES=N (0: no limit): multisampled textures and their passes get at most N samples
+    * (1: none; the resolve is then a copy), whatever the client asked for */
+   unsigned max_samples;
+   /* SG_EXPERIMENT=bits, for measuring where a frame's GPU time goes (the picture is wrong with any of them):
+    * 1 no texture barriers, 2 every draw scissored to 8x8, 4 no resolves, 8 no draws */
+   unsigned experiment;
    /* Metal visibility results: the occlusion query counting now and where its count goes, and the
     * ended ones the next sg_ctx_flush hands to its fence (sg_fence_resolve writes them) */
    struct sg_vis vis;
@@ -46,7 +52,27 @@ struct sg_device {
    /* Copies of the push blocks: Gallium reads a user constant buffer when a command is
     * emitted, after the runtime's call returned. */
    uint8_t push[3][256];
+   /* What is bound, per stage, a bit per slot; and of that, what a command now being bound has
+    * not bound again yet (sg_ctx_begin_bindings .. sg_ctx_end_bindings). */
+   struct sg_bound {
+      uint32_t ubos, ssbos, views, samplers, images;
+   } bound[3], stale[3];
+   /* The blend, depth/stencil and rasterizer states of the last draw: one that repeats them
+    * skips the CSO cache's hashing. */
+   struct pipe_blend_state last_blend;
+   struct pipe_depth_stencil_alpha_state last_dsa;
+   struct pipe_rasterizer_state last_rs;
+   bool last_valid;
 };
+
+/* The sample count a texture or pass of `samples` gets here, as Gallium counts (0: single). */
+static inline unsigned
+sg_samples(const struct sg_device *dev, unsigned samples)
+{
+   if (dev->max_samples && samples > dev->max_samples)
+      samples = dev->max_samples;
+   return samples > 1 ? samples : 0;
+}
 
 struct sg_buffer {
    struct sg_device *dev;

@@ -14,7 +14,7 @@ use crate::error::{gallium, invalid, not_yet, Error};
 use crate::ffi;
 use crate::library::Function;
 use crate::resource::SgView;
-use metal2vulkan::bind::{BindShape, BindingPlan, Dispatch, SamplerDescriptor};
+use metal2vulkan::bind::{BindShape, BindState, BindingPlan, Dispatch, SamplerDescriptor};
 use metal2vulkan::cache::{SpecializationKey, VariantKey};
 use metal2vulkan::metal::state::DepthStencilDescriptor;
 use metal2vulkan::pipeline::{
@@ -398,6 +398,22 @@ impl Plans {
         self.0.lock().unwrap_or_else(|p| p.into_inner()).push((shape.clone(), plan.clone()));
         Ok(plan)
     }
+
+    /// The plan for `state`'s shape, found without making the shape (`BindState::has_shape`);
+    /// `make` gets the shape when no plan has it yet.
+    pub(crate) fn get_for(&self, state: &BindState, make: impl FnOnce(&BindShape) -> Result<BindingPlan, Error>)
+                          -> Result<Arc<BindingPlan>, Error> {
+        {
+            let plans = self.0.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(i) = state.position_of_shape(plans.iter().map(|(s, _)| s)) {
+                return Ok(plans[i].1.clone());
+            }
+        }
+        let shape = state.shape();
+        let plan = Arc::new(make(&shape)?);
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).push((shape, plan.clone()));
+        Ok(plan)
+    }
 }
 
 // ---- variants ----
@@ -698,8 +714,8 @@ impl RenderVariant {
         Ok(RenderVariant { key: key.clone(), pipeline, vs, fs, plans: Plans::default() })
     }
 
-    fn plan(&self, device: &Device, shape: &BindShape) -> Result<Arc<BindingPlan>, Error> {
-        self.plans.get(shape, || Ok(self.pipeline.plan(device.translator(), shape)?))
+    fn plan(&self, device: &Device, state: &BindState) -> Result<Arc<BindingPlan>, Error> {
+        self.plans.get_for(state, |shape| Ok(self.pipeline.plan(device.translator(), shape)?))
     }
 }
 
@@ -750,15 +766,21 @@ impl RenderPipelineState {
     /// The variant a draw bound as `shape` runs, and its plan for `shape`: the base and its plan,
     /// or the variant the base's plan names (`BindingPlan::variant`), compiled when first needed,
     /// with its own plan, which names the same variant.
-    pub(crate) fn settle(&self, shape: &BindShape) -> Result<(Arc<RenderVariant>, Arc<BindingPlan>), Error> {
+    /// Whether the base compile's fragment function reads the pass's attachments (input
+    /// attachments: Metal's framebuffer fetch).
+    pub(crate) fn reads_attachments(&self) -> bool {
+        !self.0.base.pipeline.graphics.input_attachments.is_empty()
+    }
+
+    pub(crate) fn settle(&self, state: &BindState) -> Result<(Arc<RenderVariant>, Arc<BindingPlan>), Error> {
         let s = &self.0;
-        let plan = s.base.plan(&s.device, shape)?;
+        let plan = s.base.plan(&s.device, state)?;
         if plan.variant == s.base.key {
             return Ok((s.base.clone(), plan));
         }
         let wanted = plan.variant.clone();
         let variant = s.variants.get(&wanted, || RenderVariant::compile(&s.device, &s.descriptor, &wanted))?;
-        let plan = variant.plan(&s.device, shape)?;
+        let plan = variant.plan(&s.device, state)?;
         if plan.variant != variant.key {
             return Err(not_yet(format!(
                 "a render variant ({}) whose own plan asks for another ({})",

@@ -62,6 +62,85 @@ Results on the Pixel 1 (2026-12-14, kernels 0223 and 0224):
   points of interest, the location dot, the controls and the search card; panning works. No refusal in its log, no
   GPU hang, no SMMU fault. Look Around opens and shows its imagery (a 710x534 pass besides the map's), also without a refusal.
 
+## Frame rate on the Pixel 1 (2026-12-14)
+
+Measured in Maps with a scripted pan (`tools/phonectl.py drag`, 34 s), the phone hot (thermal level 3: CPUs at
+806/883 MHz, GPU at 400 MHz, DDR at 1017 MHz), which is where it settles with Maps on screen.
+
+**Where to read it:**
+
+- The kernel's `SWEET PERF: gpu busy N% | kernel a% backboardd b% (submits/s) Maps c% (submits/s)` line, every 10 s
+  (xnu 0225): the GPU's busy time by submitter, sampled every 0.5 ms while work is outstanding. "kernel" is the
+  present's own quads.
+- The runtime's line in `/private/var/sweetmtl/log/<process>.log`, every 10 s while command buffers complete
+  (`runtime/src/stats.rs`; `SWEETMTL_STATS=0` turns it off): frames/s, draws a frame, the time a frame's draws take
+  to record (the caller's thread), to bind and to replay (the queue's thread), the share of draws taken from the bind
+  cache, a frame's commit-to-completion time, and how long callers waited for scheduling.
+- `spindump NAME 10 10 -file F` on the phone, named with `tools/sweet-trace/spinsym.py` (shared cache frames from
+  `tools/sweet-trace/dsc-syms.pickle`, the plug-in's from `out/ios/SweetMetal.unstripped`).
+
+**What a Maps frame cost before** (plug-in of dc36fa6, 247 draws in one 750x1334 pass of 4 samples and its resolve):
+12.4 to 13.8 frames/s. Maps's main thread spent 25 ms a frame in the draws' recording, which ran the translator's
+binder for each draw (0.1 ms a draw), and 9 ms waiting for the command buffer to be scheduled; the queue's thread
+replayed it in 8 ms. The GPU was busy 30 ms for a Maps frame, 5 to 6 ms for each of backboardd's composites and as
+long for the kernel's present; 65 % busy in all. backboardd composites about twice per Maps frame while the location
+dot is on screen (the dot is a view of its own with an animation). With the dot on screen and nothing moving, Maps
+draws 8 frames/s on its own schedule (its main thread waits for the display link 60 % of the time) and the phone
+still reaches thermal level 3.
+
+**What changed:**
+
+- A draw is recorded as a snapshot of the encoder's state (the argument tables are shared with the draws recorded
+  from them and copied when changed afterwards) and bound on the queue's thread, which works through a command
+  buffer's draws while the caller encodes the next. Recording: 25 ms to 2.5 ms a frame. A draw the binder refuses
+  now fails its command buffer when it runs (logged as `command buffer refused: draw: ...`) instead of at the call.
+- The queue's thread keeps the commands of the last 4 frames' draws by everything the binder made them from
+  (`BindCache` in `runtime/src/command.rs`); 66 to 70 % of Maps's draws repeat one (binding: 16 to 25 ms to 8 ms a
+  frame). `SWEETMTL_BIND_CACHE=0` turns it off.
+- The queue's thread and the completion thread run in the caller's class (user-interactive) instead of a new
+  thread's default, at which every daemon's work came before a frame's replay.
+- The shim knows what is bound: a draw unbinds what the draw before it bound and it does not, instead of every slot
+  of every stage before each draw; a draw that repeats the last one's blend, depth/stencil or rasterizer state skips
+  the CSO cache.
+- `sg_ctx_flush` sends the submit to the kernel (freedreno kept it until someone waited for its fence, which was
+  the completion thread, later): "scheduled" now means the GPU has it, which is what a client's present after
+  `waitUntilScheduled` relies on.
+- xnu 0226: a wait for the GPU sleeps longer between two looks at its fence the longer it has waited (a sixteenth
+  of the wait so far, 1 ms at most, where it was 0.1 or 0.2 ms). The present's wait behind a client's 30 ms frame
+  was a kernel thread waking 5000 to 10000 times a second: `kernel_task` took 30 to 54 % of a CPU with Maps on screen.
+
+**Measured after** (kernel 0225, everything above but the bind cache hitting and xnu 0226): the same pan at about
+17 frames/s (the kernel's count of Maps's submits; GPU 80 % busy). With the cache hitting, the binder's share fell as
+stated, but the pan and xnu 0226 were not measured: the phone's battery ran empty first (under this load it loses
+about 24 % an hour on a Mac's USB port, and the Mac had gone to sleep). The build before the cache hit passed the
+three test tools and drew Maps correctly; with the cache hitting, on xnu 0226, one screenshot shows Maps drawn
+correctly, and **the test tools were not run again**.
+
+**Where the GPU's time goes** (`SG_EXPERIMENT=bits` in `/private/var/sweetmtl/env`, each of which makes the picture
+wrong: 1 no texture barriers, 2 every draw scissored to 8x8, 4 no resolves, 8 no draws; Maps idle, GPU at 400 MHz):
+
+| | GPU time a Maps frame |
+| --- | --- |
+| as it is (4 samples) | 27.6 ms |
+| no texture barriers | 27.5 ms |
+| every draw scissored to 8x8 | 4.6 ms |
+| no resolve | 25.1 ms |
+| no draws | 2.4 ms |
+| `SG_MAX_SAMPLES=1` | 18.3 ms |
+
+So it is fill: the pass's fragments, written to memory (freedreno's sysmem mode, which the framebuffer fetches
+need). Tiles were tried (`FD_MESA_DEBUG=gmem`, no barriers): 56 ms a frame at 600 MHz and two GPU hangs in a minute;
+the Adreno 530 has 1 MiB of tile memory, which is 31 tiles of this pass at 4 samples.
+
+- **`SG_MAX_SAMPLES=N`** (in `/private/var/sweetmtl/env`, read when a process gets its device): multisampled
+  textures and their passes get at most N samples whatever the client asked for. With 1 Maps's pass is a third
+  cheaper and polygon edges are stair-stepped (roads and labels are antialiased by their shaders and look the same).
+  Off by default.
+
+**Open:** the replay (8 to 12 ms a frame, which the main thread waits for); the 30 % of draws that never repeat;
+the GPU's fill; backboardd's second composite per frame and its wait for the GPU at frame end; heat (at level 0 the
+CPUs are 1.5 times and the GPU 1.5 times faster than in these numbers).
+
 ---
 
 # sweetmtl: a Metal device on the Adreno 540 (Gallium freedreno)

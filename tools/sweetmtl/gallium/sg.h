@@ -292,6 +292,9 @@ void sg_ctx_set_image(struct sg_device *dev, uint32_t stage, uint32_t slot,
                       uint64_t offset, uint64_t size, bool writable);
 /* Unbinds every binding of every stage (before each command's own). */
 void sg_ctx_reset_bindings(struct sg_device *dev);
+/* Around one command's sg_ctx_set_* calls: afterwards only what the command bound is bound. */
+void sg_ctx_begin_bindings(struct sg_device *dev);
+void sg_ctx_end_bindings(struct sg_device *dev);
 
 /* Runs `grid` workgroups of the shader's specialized local size. */
 bool sg_ctx_dispatch(struct sg_device *dev, struct sg_shader *cs, const uint32_t grid[3],

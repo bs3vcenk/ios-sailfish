@@ -198,6 +198,7 @@ sg_texture_new(struct sg_device *dev, const struct sg_texture_desc *desc)
       templ.nr_samples = 0;
       templ.nr_storage_samples = 0;
    }
+   templ.nr_samples = templ.nr_storage_samples = sg_samples(dev, templ.nr_samples);
    if (!supported(dev, &templ)) {
       /* not every format renders or samples: keep exactly what the usage asks for */
       templ.bind = sg_bind_from_usage(desc->vk_format, desc->usage) |
