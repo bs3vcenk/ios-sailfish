@@ -1,0 +1,53 @@
+diff --git a/bsd/dev/sweet_thermal.c b/bsd/dev/sweet_thermal.c
+index e237f0f..8a8b617 100644
+--- a/bsd/dev/sweet_thermal.c
++++ b/bsd/dev/sweet_thermal.c
+@@ -335,6 +335,9 @@ therm_thread(void *arg, wait_result_t result)
+ 	uint32_t ib_perf = 0, ib_pwr = 0, ib_count = 0;
+ 	(void)PE_parse_boot_argn("sweetiboost", &ib_perf, sizeof(ib_perf));
+ 	(void)PE_parse_boot_argn("sweetiboostpwr", &ib_pwr, sizeof(ib_pwr));
++	uint32_t bb_s = 75;
++	uint64_t bb_t0 = mach_absolute_time();
++	(void)PE_parse_boot_argn("sweetbootboost", &bb_s, sizeof(bb_s));
+ 	bool ib_hot = false;
+ 	uint64_t next_full = 0, tick_abs, ib_swaps = 0, ib_swaps_at = 0;
+ 	int ib_fps = 0, which = 0, t = TS_INVALID;
+@@ -418,13 +421,25 @@ therm_thread(void *arg, wait_result_t result)
+ 			ib_swaps_at = nowa;
+ 		}
+ 
+-		if (active && ib_perf > lvl_perf[0] && t != TS_INVALID) {
+-			uint32_t bpwr = ib_pwr > lvl_pwr[0] ? MIN(ib_pwr, 1593u) : lvl_pwr[0];
+-			uint32_t bperf = MIN(ib_perf, 2150u);
++		/*
++		 * Boot boost (0217, sweetbootboost=SECONDS, default 75, 0 = off): the same higher clocks
++		 * for the first seconds after boot, when every daemon starts at once and all four cores
++		 * are busy for a minute (the wallpaper came 69 s after boot: PosterBoard queued behind
++		 * the others, then its extensions missed launchd's 5 s check-in and were started again).
++		 * Same thermal conditions as the interactive boost; sweetiboost's clocks if given.
++		 */
++		uint64_t up_ns;
++		absolutetime_to_nanoseconds(mach_absolute_time() - bb_t0, &up_ns);  /* since this thread began: the counter also runs in the boot loader */
++		bool in_boot = bb_s != 0 && up_ns < (uint64_t)bb_s * NSEC_PER_SEC;
++		uint32_t e_perf = ib_perf ? ib_perf : ((in_boot || therm_ib_on) ? 1824u : 0);
++		uint32_t e_pwr = ib_perf ? ib_pwr : ((in_boot || therm_ib_on) ? 1478u : 0);
++		if (active && e_perf > lvl_perf[0] && t != TS_INVALID) {
++			uint32_t bpwr = e_pwr > lvl_pwr[0] ? MIN(e_pwr, 1593u) : lvl_pwr[0];
++			uint32_t bperf = MIN(e_perf, 2150u);
+ 			uint64_t idle_ns;
+ 			absolutetime_to_nanoseconds(mach_absolute_time() - sweet_touch_stamp, &idle_ns);
+-			bool used = sweet_touch_stamp != 0 && (idle_ns < IBOOST_TOUCH_MS * NSEC_PER_MSEC ||
+-			    (idle_ns < IBOOST_ANIM_MS * NSEC_PER_MSEC && ib_fps >= 20));
++			bool used = in_boot || (ib_perf != 0 && sweet_touch_stamp != 0 && (idle_ns < IBOOST_TOUCH_MS * NSEC_PER_MSEC ||
++			    (idle_ns < IBOOST_ANIM_MS * NSEC_PER_MSEC && ib_fps >= 20)));
+ 			if (t >= up) {
+ 				ib_hot = true;
+ 			} else if (t < down) {
+@@ -447,6 +462,7 @@ therm_thread(void *arg, wait_result_t result)
+ 						(void)sweet_perf_set_mhz(1, lvl_perf[0]);
+ 						(void)sweet_perf_set_volt(false);
+ 						ib_perf = 0;
++						bb_s = 0;
+ 						therm_ib_armed = 0;
+ 						sweet_perf_quiet = 0;
+ 						printf("SWEET THERMAL: interactive boost failed (rail or PLL), off for this boot\n");
