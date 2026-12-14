@@ -21,10 +21,11 @@ Cheapest and most useful first.
 5. **Sensors** (rotation, compass, motion)
 6. **Metal** (Maps, Weather's effects, Photos)
 
-Then, as wanted: Weather data and App Store browsing (sapd), video and HEIC decode, flashlight, SSH,
+Then, as wanted: Weather data and App Store browsing (sapd), video and HEIC decode, flashlight,
 keychain storage, Wi-Fi improvements, camera, cellular.
 
-Done out of order, because it shortens every test: ~~USB networking and logs over USB~~ (xnu 0206, 0208).
+Done out of order, because it shortens every test: ~~USB networking and logs over USB~~ (xnu 0206, 0208),
+~~SSH and Sileo~~ (`tools/jb`).
 
 ## Items
 
@@ -174,10 +175,14 @@ Done out of order, because it shortens every test: ~~USB networking and logs ove
 
 - lopro104/ios-sunfish and aTechGeekDev/ios-apollo: the PMIC flash LED plus the Control Center button.
 
-### SSH / Sileo
+### SSH / Sileo (done, `tools/jb`, xnu 0222)
 
-- lopro104/ios-sunfish (OpenSSH over Wi-Fi, key login), ios-umi, tosasitill/ios_plj110 (Sileo, Procursus).
-  Would replace the TWRP / installer round trip for pushing files.
+- Procursus rootless bootstrap under `/var/jb`, OpenSSH started by launchd (key logins, USB link or Wi-Fi),
+  Sileo 2.5.1 installing from the Procursus repository. README, "SSH and Sileo", has the steps and what had to
+  be found out. From lopro104/ios-sunfish (`tools/mk-jb.sh`, from HackiOS) and qcom-toolbox/ios-umi
+  (`tools/umi-jailbreak-stage.sh`) came the package list and the three packages to remove; the first stage
+  through the boot-time installer, the launchd job and Sileo's marker file are this port's.
+- **Open:** tweak injection (ElleKit; ios-sunfish loads it from its own init), typing over the USB link.
 
 ### USB networking and logs over USB (done, xnu 0206 and 0208)
 

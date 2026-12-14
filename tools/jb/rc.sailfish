@@ -1,0 +1,28 @@
+#!/var/jb/usr/bin/sh
+# /var/jb/etc/rc.sailfish: run as root at every boot by the launchd job com.sailfish.jb
+# (tools/jb/stage.py adds the job to /System/Library/xpc/launchd.plist). It starts what
+# lives under /var/jb, as a jailbreak does after it has run. Output: /var/log/sailfish-jb.log.
+J=/var/jb
+export PATH=$J/usr/local/sbin:$J/usr/local/bin:$J/usr/sbin:$J/usr/bin:$J/sbin:$J/bin:/usr/sbin:/usr/bin:/sbin:/bin
+echo "rc.sailfish: start"
+[ -f $J/etc/pwd.db ] || pwd_mkdb -p $J/etc/master.passwd
+
+if [ -x $J/usr/bin/launchctl ] && [ -f $J/Library/LaunchDaemons/com.openssh.sshd.plist ]; then
+	# the whole prefix is there: launchd runs the daemons its packages ship (sshd among them)
+	for p in $J/Library/LaunchDaemons/*.plist; do
+		# a package may ship a job switched off (atrun); launchd refuses those with an error
+		if grep -A1 '<key>Disabled</key>' "$p" | grep -q '<true/>'; then
+			continue
+		fi
+		launchctl bootstrap system "$p" || echo "rc.sailfish: $p not loaded"
+	done
+	for f in $J/etc/rc.d/*; do
+		[ -x "$f" ] && "$f"
+	done
+	echo "rc.sailfish: done"
+else
+	# first stage (tools/jb/stage.py slim.install): nothing but sshd, run from here
+	ssh-keygen -A
+	echo "rc.sailfish: first stage, sshd"
+	exec $J/usr/sbin/sshd -D -e
+fi

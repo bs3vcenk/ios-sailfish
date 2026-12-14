@@ -24,6 +24,7 @@ This project ports Apple's open-source XNU kernel (xnu-8796, the iOS 16 generati
   The level is capped 20 dB under full scale (`sailfishaudiobelow`, eighths of a dB), because the amplifier runs
   without its speaker protection. `sailfishaudio=0` turns sound off. No microphones, no earpiece, no headphone output yet.
 - **USB link to a computer** (patches 0206, 0208; boot-arg `sweetusb=2`): the phone is a USB Ethernet adapter (CDC ECM, high speed) with its own DHCP server, so macOS and Windows need no setup (computer 192.168.7.1, phone 192.168.7.2). Over it: the kernel log live from the first line (TCP 5141), and remote control (TCP 5144): taps, swipes, keys, a screenshot in under a second, and a restart into the boot loader. `tools/phonectl.py` is the computer side. The link is up about 6 seconds after `fastboot boot`.
+- **SSH and Sileo** (`tools/jb`): the Procursus "rootless" distribution lives under `/var/jb` (nothing in the system tree is replaced), launchd starts OpenSSH 8 seconds after boot, and logins are by key only: `ssh root@192.168.7.2` over the USB link, or the phone's Wi-Fi address. Sileo is on the home screen, lists the Procursus repository (1,273 packages) and installs from it; `apt` and `dpkg` work in the shell. No tweak injection (ElleKit is not installed). See "SSH and Sileo" below.
 - **Wi-Fi**: the Settings Wi-Fi page lists networks, joins WPA2 networks with a password, forgets and rejoins; iOS gets its address by DHCP and Safari loads pages.
 
 ## What works
@@ -109,6 +110,33 @@ Host tools besides Xcode 15.4 (unpacked at `research/xcode15/Xcode.app`; it runs
 
 5. **Logs and control:** with `sweetusb=2` and the phone on a USB cable: `tools/phonectl.py wait`, then `tools/phonectl.py log OUT.txt` (kernel log from boot on, live), `tools/phonectl.py shot OUT.png`, `tap X Y`, `swipe`, `home`, and `tools/phonectl.py fastboot` to get back to the boot loader for the next image. Coordinates are 750 x 1334, as in the bench scripts. After a hang or panic the log is still in the ring: boot TWRP (`fastboot boot twrp.img`), then `tools/sweet-log-pull.sh OUT.txt`.
 
+## SSH and Sileo
+
+What a jailbreak leaves on an iPhone 8 with iOS 16, without the jailbreak: the kernel here already runs any signed-by-anyone binary with the entitlements of its own signature, so the [Procursus](https://github.com/ProcursusTeam/Procursus) "rootless" bootstrap, OpenSSH and [Sileo](https://github.com/Sileo/Sileo) run as they are. Everything is under `/var/jb`; outside it there are three files: one job in `/System/Library/xpc/launchd.plist` (the plist as it was is kept beside it as `launchd-pre-jb.plist`), the empty marker `/cores/jbloader`, and the log `/var/log/sailfish-jb.log`. Nothing downloaded is in this repository.
+
+```sh
+tools/jb/stage.py OUT --launchd PHONE_LAUNCHD_PLIST     # downloads, checks, builds OUT/slim.install
+#   boot once with the archive (mkboot INSTALL=OUT/slim.install): sshd is up on that same boot
+tools/jb/install.sh OUT                                 # the rest, over SSH (USB link)
+```
+
+1. **`stage.py`** fetches the bootstrap (20 MB), the package index and five packages (OpenSSH 9.7p1, Sileo 2.5.1). The bootstrap and the index are checked against Procursus' signing key with `gpg`, the packages against the index. `PHONE_LAUNCHD_PLIST` is the phone's own `/System/Library/xpc/launchd.plist` (`tools/hfsread.py DEV /System/Library/xpc/launchd.plist OUT` from TWRP). The public key that may log in is `~/.ssh/id_ed25519.pub` or `id_rsa.pub` (`--key`).
+2. **First stage:** the phone has no shell and no way to take a file, except the kernel's boot-time installer (patch 0201). `slim.install` (12 MB, 53 entries) is sshd, `sh`, `tar` and a dozen tools with their libraries as plain files, the key, and the launchd job `com.sailfish.jb`, which runs `/var/jb/etc/rc.sailfish` as root at every boot. The installer writes before launchd reads its plist, so sshd runs on the very boot that installs it.
+3. **`install.sh`** sends the bootstrap tar through SSH and unpacks it on the phone with the phone's `tar`, so owners, set-user-ID bits and links are Procursus' own; then `setup.sh` runs there: the bootstrap's first-run script, `dpkg -i` of OpenSSH and Sileo, `uicache` for the icon. From the next boot on `rc.sailfish` hands the daemons that packages ship in `/var/jb/Library/LaunchDaemons` to launchd (`launchctl bootstrap`), sshd among them, listening on ports 22 and 2222.
+
+What had to be found out:
+
+- **sshd:** it must be started by its absolute path, and Procursus' build has no user to drop to before the login (`UsePrivilegeSeparation no`, as in the package's own configuration).
+- **Logins by key only.** `setup.sh` puts `PasswordAuthentication no` and `PermitRootLogin prohibit-password` at the top of `sshd_config`: the bootstrap's `mobile` account has a well-known default password, and sshd listens on Wi-Fi too. Set your own with `passwd mobile` if you want `sudo`.
+- **Three bootstrap packages go** (`shshd`, `libdimentio0`, `libkrw0`): they need a kernel read/write plug-in that a jailbreak brings, and `apt` installs nothing while that dependency is unmet.
+- **Sileo and `/cores/jbloader`:** Sileo takes the paths of `rm`, `mkdir`, `chown` from the jailbreak it detects by marker files. With none it runs `/bin/rm`, which iOS does not have; nothing reports the failure, every source stays "Untitled Repo" and nothing installs. `/cores/jbloader` is the marker of palera1n, whose rootless mode on an iPhone 8 is the same layout as this one. Sileo's root commands (a `posix_spawn` with a persona override, under the entitlement `com.apple.private.persona-mgmt`) worked on this kernel without a change.
+- **The boot job needs `ProcessType` `Interactive`:** without it sshd answered 56 s after boot, behind every other daemon; with it, after 8 s.
+- **The USB link died for good after the cable was out for 21 s** (patch 0222): the driver's transmit queue of 32 frames filled behind the frame in flight, the bus reset on the way back ended that transfer, and a full queue was only ever emptied by a frame going out. The queue is now emptied when the link goes down. Not reproduced on purpose (a suspend from the Mac did not stall the link); the fix follows from the log of the one failure (frames received, none sent) and the code.
+
+Also there now: `tools/jb/oslog.sh OUT.logarchive` copies the phone's unified log over SSH into an archive that `log show --archive` reads on a Mac (before: a TWRP boot).
+
+Not done: tweak injection (ElleKit needs a hook into launchd's spawns that a jailbreak provides), and a typing path for the bench tools (Sileo's search was not tried; the test install went through a category list). One of five boots during this work had no network because the Wi-Fi firmware crashed during the handshake (seen before, see the kernel log line "the firmware has crashed"); a reboot cures it.
+
 ## Repository layout
 
 | Path | Contents |
@@ -120,6 +148,7 @@ Host tools besides Xcode 15.4 (unpacked at `research/xcode15/Xcode.app`; it runs
 | `tools/sweet-trace/` | Performance tooling for the tracer in the kernel (see below): `dump-pull.py` fetches traces and screenshots from the phone, `trace.py` / `swipes.py` / `events.py` analyse them, `late.py` / `presents.py` / `cpus.py` / `appcost.py` look at late frames, panel cadence and core placement, `bench/std.txt` is the standard touch script (`cc-today.txt`, `cc-heat.txt`: the Control Center tests) |
 | `tools/gpu-shaders/`, `tools/ir3asm/` | Hand-written Adreno compute shaders used by the kernel (frame scaling, self-tests) and their assembler |
 | `tools/phonectl.py` | Computer side of the USB link: live kernel log, taps, swipes, keys, screenshots, restart into the boot loader |
+| `tools/jb/` | SSH and Sileo: `stage.py` (downloads and checks the Procursus bootstrap, builds the first-stage installer archive), `install.sh` and `setup.sh` (the rest, over SSH), `rc.sailfish` (run at every boot), `oslog.sh` (the unified log over SSH) |
 | `tools/mkiosroot*.sh`, `tools/sweet-root-tweaks.py` | iOS root image builder and the userland changes it needs |
 
 ## Notable kernel pieces
