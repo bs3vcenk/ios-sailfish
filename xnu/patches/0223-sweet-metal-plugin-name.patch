@@ -1,0 +1,37 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 258fdfd..9487ce4 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -194,6 +194,14 @@ OSDefineMetaClassAndStructors(AppleCLCD, IOMobileFramebuffer);
+  * boot, logs/pixel-0165a.txt = 30 s). This one has no MetalPluginName, so
+  * Metal passes over it and CA still picks GLES (sweetgl). Boot-arg
+  * sweetaccel=0 leaves it out. Idea from the ios-topaz fork (0138).
++ *
++ * 0223 (from ios-taimen 0329): boot-arg sweetmtl makes it Metal's.
++ * MTLRegisterDevices then loads /System/Library/Extensions/NAME.bundle and
++ * asks its class (a _MTLDevice subclass) for a device with
++ * -initWithAcceleratorPort:, in every process that wants one; the plug-in
++ * (tools/sweetmtl) answers nil outside its client list, backboardd among
++ * them, so CA stays on GLES there. sweetmtl=1: NAME SweetMetal; any other
++ * value is the name. sweetmtlclass= names the class (SweetMTLDevice).
+  */
+ class IOAcceleratorES : public IOService {
+ 	OSDeclareDefaultStructors(IOAcceleratorES);
+@@ -466,6 +474,17 @@ AppleCLCD::start(IOService *provider)
+ 	PE_parse_boot_argn("sweetaccel", &accel, sizeof(accel));
+ 	IOAcceleratorES *es = accel ? OSTypeAlloc(IOAcceleratorES) : NULL;
+ 	if (es != NULL && es->init() && es->attach(this)) {
++		char mtl[64] = "", mtlclass[64] = "SweetMTLDevice";
++		if (PE_parse_boot_arg_str("sweetmtl", mtl, sizeof(mtl)) && mtl[0] != 0 && strcmp(mtl, "0") != 0) {
++			if (strcmp(mtl, "1") == 0) {
++				strlcpy(mtl, "SweetMetal", sizeof(mtl));
++			}
++			(void)PE_parse_boot_arg_str("sweetmtlclass", mtlclass, sizeof(mtlclass));
++			es->setProperty("MetalPluginName", mtl);
++			es->setProperty("MetalPluginClassName", mtlclass);
++			es->setProperty("model", "Adreno 530");
++			IOLog("SWEET MTL: IOAcceleratorES with MetalPluginName %s, class %s\n", mtl, mtlclass);
++		}
+ 		es->registerService();
+ 	}
+ 	OSSafeReleaseNULL(es);

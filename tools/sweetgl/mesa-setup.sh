@@ -8,13 +8,16 @@ set -e
 R=$(cd "$(dirname "$0")/../.." && pwd)
 export DEVELOPER_DIR=$R/research/xcode15/Xcode.app/Contents/Developer
 export PATH=$R/research/tools/venv/bin:$R/research/tools/bin:$PATH
-cd "$R/research/mesa"
+# SWEET_MESA_SRC / SWEET_MESA_BUILD: another tree and build directory (tools/sweetmtl/mesa-setup.sh)
+M=${SWEET_MESA_SRC:-$R/research/mesa}
+B=${SWEET_MESA_BUILD:-$R/research/mesa-ios}
+cd "$M"
 tag=$(git describe --tags --exact-match 2>/dev/null || true)
-[ "$tag" = mesa-26.3.0 ] || echo "warning: research/mesa is at '${tag:-untagged}', mesa.patch is for mesa-26.3.0" >&2
+[ "$tag" = mesa-26.3.0 ] || echo "warning: $M is at '${tag:-untagged}', mesa.patch is for mesa-26.3.0" >&2
 # ios-cross.txt names the toolchain by absolute path: @ROOT@ is this checkout.
 sed "s#@ROOT@#$R#g" "$R/tools/sweetgl/ios-cross.txt" > "$R/research/ios-cross.txt"
-rm -rf ../mesa-ios
-meson setup ../mesa-ios --cross-file "$R/research/ios-cross.txt" \
+rm -rf "$B"
+meson setup "$B" --cross-file "$R/research/ios-cross.txt" \
 	--buildtype=release -Db_ndebug=true -Ddefault_library=static \
 	-Dplatforms= -Degl=disabled -Dglx=disabled -Dgbm=disabled \
 	-Dgallium-drivers=freedreno -Dvulkan-drivers= -Dfreedreno-kmds=msm \
