@@ -110,7 +110,7 @@ Done out of order, because it shortens every test: ~~USB networking and logs ove
   sweetgl uses; there is no Vulkan driver. Apps named in `/private/var/sweetmtl/clients` get the device; backboardd
   and SpringBoard stay on GLES.
 - **Result:** Maps draws its map (labels, points of interest, the location dot), its controls and the search card,
-  and pans; no Metal refusal and no GPU hang in the runs so far. The test tools pass as on the Adreno 540
+  pans, and shows Look Around; no Metal refusal and no GPU hang in the runs so far. The test tools pass as on the Adreno 540
   (`tools/sweetmtl/README.md` has the numbers).
 - **What it took here:**
   - xnu 0223: boot-arg `sweetmtl=1` names the plug-in bundle on the `IOAcceleratorES` (ios-taimen 0329).
@@ -122,8 +122,9 @@ Done out of order, because it shortens every test: ~~USB networking and logs ove
     as a layer of its own, and the kernel copies a swap's layers over each other without blending: the panel showed
     the search card and the location dot without the map.
 - **Open:**
-  - Only Maps has drawn through it. Weather opened without asking for a device (no forecast data, so no animated
-    background). Look Around, Safari's WebGL and the poster extensions are not tried.
+  - Only Maps has drawn through it, Look Around included (the street imagery in its panel at 710x534, the
+    coverage lines on the map; no refusal, no GPU hang or SMMU fault). Weather opened without asking for a device
+    (no forecast data, so no animated background). Safari's WebGL and the poster extensions are not tried.
   - **Photos as a client draws an empty grid**, so it is not on the client lists (without a device it uses its
     other renderer and shows the library as before). What was found and fixed on the way (2026-12-14):
     - It aborted at launch: PhotosUICore reads the largest texture size from Metal's private limits table, which

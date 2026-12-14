@@ -60,7 +60,7 @@ Results on the Pixel 1 (2026-12-14, kernels 0223 and 0224):
   backboardd kept drawing.
 - Maps as a client (kernel 0224): the map at 750x1334 with 4 samples into `BGRA8Unorm_sRGB`, resolved; labels,
   points of interest, the location dot, the controls and the search card; panning works. No refusal in its log, no
-  GPU hang, no SMMU fault. Look Around is not tried.
+  GPU hang, no SMMU fault. Look Around opens and shows its imagery (a 710x534 pass besides the map's), also without a refusal.
 
 ---
 
