@@ -123,8 +123,11 @@ Done out of order, because it shortens every test: ~~USB networking and logs ove
     the search card and the location dot without the map.
 - **Open:**
   - Only Maps has drawn through it. Weather opened without asking for a device (no forecast data, so no animated
-    background) and Photos took a device and drew nothing with it on its welcome screen. Look Around, Safari's WebGL
-    and the poster extensions (ios-taimen got these as far as its notes say) are not tried.
+    background). Look Around, Safari's WebGL and the poster extensions are not tried.
+  - **Photos crashes at launch when it is a client** (`MobileSlideShow`): an assertion in PhotosUICore's
+    `PXGCreateContext` (`PXGTextureUtilities.m:290`, "Invalid parameter not satisfying:
+    !PXPixelSizeAreaIsZero(roundedSize)") right after it takes the device, before any command buffer. Without a
+    device it opens as before, so it is not on the client lists. Not looked into yet.
   - ios-taimen's GX power-cycle fallback for a hang the soft reset cannot clear (0372) is not ported: it is written
     for the MSM8998's clock controller.
   - The kernel could blend a swap's layers itself, which would let CoreAnimation detach Maps's drawable again and

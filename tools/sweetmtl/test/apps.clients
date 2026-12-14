@@ -1,6 +1,6 @@
 # /private/var/sweetmtl/clients: the processes the SweetMetal plug-in gives a Metal device, one name per line.
 # backboardd and SpringBoard are not listed: they stay on GLES (sweetgl).
+# Not MobileSlideShow (Photos): with a device it aborts at launch (ROADMAP item 6).
 mtltest
 Maps
 Weather
-MobileSlideShow

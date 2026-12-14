@@ -20,8 +20,9 @@ CI); it still describes the layers, the coverage and the tests. What differs her
 - **Logs:** a client whose stderr is /dev/null writes to `/private/var/sweetmtl/log/<process>.log` instead (read it
   with `tail` over SSH; started over when past 8 MB). `SWEETMTL_TRACE=1` in `/private/var/sweetmtl/env` adds a line
   per compiled stage, render pass and command buffer.
-- **Client lists:** `test/mtltest.clients` (the test tool only), `test/maps.clients`, `test/apps.clients` (Maps,
-  Weather, Photos).
+- **Client lists:** `test/mtltest.clients` (the test tool only), `test/maps.clients` (the one on the phone),
+  `test/apps.clients` (Maps and Weather). Photos (`MobileSlideShow`) must stay off the list for now: with a device
+  it aborts at launch in PhotosUICore's `PXGCreateContext` (a zero-sized context), see ROADMAP item 6.
 - **sweetgl:** sets `CA_DISABLE_DETACHED=1` in backboardd, as ios-taimen's does, so a Metal layer's drawable stays
   in backboardd's composite (the kernel's present does not blend a swap's layers).
 - **Mesa, for the Adreno 530:** compute shaders get at most 256 vec4 of constants (`m0/mesa-a5xx-ir3.patch`). With

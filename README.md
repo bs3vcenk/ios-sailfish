@@ -52,7 +52,7 @@ This project ports Apple's open-source XNU kernel (xnu-8796, the iOS 16 generati
 - **No Bluetooth, cellular, microphones, camera, sensors, GPS, Touch ID or SEP.**
 - **Wi-Fi is WPA2-PSK only** (no WPA3, enterprise or open networks yet); 5 GHz is scanned passively, and turning Wi-Fi off does not power the chip down.
 - **No hardware video decoder.** HEIC images and video (H.264, HEVC) decode in software (see Status), so large or high-bitrate video will be slow. The root build still converts the stock wallpapers' HEIC layers to PNG (`tools/wallpaper-heic2png.sh`); that step predates the fix and has not been retired yet.
-- **Metal is partial.** Only apps on the plug-in's client list get a device, and only Maps has been run on it. Look Around, Weather's animated backgrounds, Photos' editing, Safari's WebGL and third-party apps are untested; CoreAnimation itself still renders with OpenGL ES.
+- **Metal is partial.** Only apps on the plug-in's client list get a device, and only Maps has been run on it. Photos crashes at launch when it is given one, so it is left off the list. Look Around, Weather's animated backgrounds, Safari's WebGL and third-party apps are untested; CoreAnimation itself still renders with OpenGL ES.
 - **No thermal management:** keep turbo off for normal use.
 - **Security is off:** permissive code signing (AMFI) and sandbox policies, a stub AppleKeyStore, no data protection. Do not put anything personal on it.
 
