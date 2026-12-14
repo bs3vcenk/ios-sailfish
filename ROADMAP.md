@@ -124,10 +124,18 @@ Done out of order, because it shortens every test: ~~USB networking and logs ove
 - **Open:**
   - Only Maps has drawn through it. Weather opened without asking for a device (no forecast data, so no animated
     background). Look Around, Safari's WebGL and the poster extensions are not tried.
-  - **Photos crashes at launch when it is a client** (`MobileSlideShow`): an assertion in PhotosUICore's
-    `PXGCreateContext` (`PXGTextureUtilities.m:290`, "Invalid parameter not satisfying:
-    !PXPixelSizeAreaIsZero(roundedSize)") right after it takes the device, before any command buffer. Without a
-    device it opens as before, so it is not on the client lists. Not looked into yet.
+  - **Photos as a client draws an empty grid**, so it is not on the client lists (without a device it uses its
+    other renderer and shows the library as before). What was found and fixed on the way (2026-12-14):
+    - It aborted at launch: PhotosUICore reads the largest texture size from Metal's private limits table, which
+      the device left at zero. The frontend now fills the table from the answers it already gives.
+    - With pictures in the library its first vertex shader, which follows 64-bit pointers into its buffers,
+      aborted Mesa's compiler. Mesa 26.3.0 wants such pointers as an address and a 32-bit offset; the shim now
+      converts them as Turnip does, and ir3 for a5xx got pointer loads (`m0/mesa-a5xx-ir3.patch`). The shaders
+      compile now; **no draw has run one yet**, so the new loads are untested on the GPU.
+    - What its draws still need: the runtime refuses them ("MissingDeviceAddress") until it uploads the
+      translator's root table of buffer addresses and fills the push-constant field that points at it, and keeps
+      those buffers in the GPU submit so the kernel flushes them; and textures over two-plane '420f' surfaces
+      (its thumbnails) are "not yet" in the frontend.
   - ios-taimen's GX power-cycle fallback for a hang the soft reset cannot clear (0372) is not ported: it is written
     for the MSM8998's clock controller.
   - The kernel could blend a swap's layers itself, which would let CoreAnimation detach Maps's drawable again and

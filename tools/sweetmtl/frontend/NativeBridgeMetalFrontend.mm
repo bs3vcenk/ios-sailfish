@@ -20,6 +20,7 @@
 #import <Metal/Metal.h>
 #import <IOSurface/IOSurfaceRef.h>
 #import <objc/runtime.h>
+#import <objc/message.h>
 #include <algorithm>
 #include <atomic>
 #include <mutex>
@@ -1639,6 +1640,7 @@ static char sweetMemoryOwnerKey;
 // and installed only where the device has an answer of its own; one with an argument asks the runtime each call, and a refusal answers 0/NO
 // with the reason logged.
 static std::unordered_map<SEL,uint64_t> gAnswers;
+static std::unordered_map<SEL,uint64_t> gCountAnswers; // the counts among them (fillLimits)
 static NSUInteger countAnswer(id,SEL cmd) {return (NSUInteger)gAnswers.at(cmd);}
 static BOOL flagAnswer(id,SEL cmd) {return gAnswers.at(cmd)!=0;}
 static uint64_t askAnswer(SEL cmd,NSUInteger arg) {
@@ -1660,12 +1662,51 @@ static void installAnswers(Class cls) {
    // swap's surface was '&w4a', 8 bytes per pixel, and every swap was refused).
    if(!strcmp(name,"supportsExtendedXR10Formats"))value=0;
    gAnswers[sel]=value;
+   if(kind==NMB_ANSWER_COUNT)gCountAnswers[sel]=value;
    class_addMethod(cls,sel,kind==NMB_ANSWER_COUNT?(IMP)countAnswer:(IMP)flagAnswer,kind==NMB_ANSWER_COUNT?"Q16@0:8":"B16@0:8");
    break;
   case NMB_ANSWER_COUNT_ARG: class_addMethod(cls,sel,(IMP)countArgAnswer,"Q24@0:8Q16");break;
   case NMB_ANSWER_FLAG_ARG: class_addMethod(cls,sel,(IMP)flagArgAnswer,"B24@0:8Q16");break;
   }
  }
+}
+
+// Pixel 1 (sweetmtl): Metal's private limits table, a struct inside the base object that -[_MTLDevice limits] points at. The device's own
+// initLimits is empty (above), so the table is all zeroes, and the count answers are methods of the device class. Some clients read the
+// table itself: PhotosUICore's PXGMetalTextureConverter takes the largest 2D texture from [[device limits] + 0x84] and, with 0 there, asked
+// for a context of no size ("Invalid parameter not satisfying: !PXPixelSizeAreaIsZero(roundedSize)": Photos aborted at launch as a client).
+// The base class's getter for a limit is "limits, then load the field": stp fp,lr / mov fp,sp / bl objc_msgSend$limits / ldr w0 or x0,[x0,#off]
+// / ldp / ret. For each count the runtime answers, the field's offset and width are read from that getter, and only from one of exactly this
+// shape whose call goes where maxTextureWidth2D's goes; the answer is then written into the table. Nothing is written for another shape.
+static void fillLimits(id device,Class base) {
+#if TARGET_OS_IPHONE && defined(__arm64__)
+ SEL limitsSel=sel_registerName("limits");
+ if(!base||!class_getInstanceMethod(base,limitsSel))return;
+ uint8_t *object=(uint8_t *)(__bridge void *)device,*end=object+class_getInstanceSize(base);
+ uint8_t *limits=((uint8_t *(*)(id,SEL))objc_msgSend)(device,limitsSel);
+ if(limits<object||limits>=end){NBLOG(@"native-metal: limits table outside the device object: not filled");return;}
+ auto getter=[&](SEL sel,const uint32_t **target,size_t *offset,size_t *width) {
+  Method m=class_getInstanceMethod(base,sel);if(!m)return false;
+  const uint32_t *code=(const uint32_t *)method_getImplementation(m);
+  if(code[0]!=0xa9bf7bfd||code[1]!=0x910003fd||(code[2]>>26)!=0x25||code[4]!=0xa8c17bfd||code[5]!=0xd65f03c0)return false;
+  int32_t words=(int32_t)(code[2]<<6)>>6;*target=code+2+words;
+  if((code[3]&0xffc003ff)==0xb9400000){*offset=((code[3]>>10)&0xfff)*4;*width=4;}
+  else if((code[3]&0xffc003ff)==0xf9400000){*offset=((code[3]>>10)&0xfff)*8;*width=8;}
+  else return false;
+  return limits+*offset+*width<=end;
+ };
+ const uint32_t *limitsCall=nullptr,*call=nullptr;size_t offset=0,width=0;unsigned filled=0;
+ if(!getter(sel_registerName("maxTextureWidth2D"),&limitsCall,&offset,&width)){NBLOG(@"native-metal: limits table not filled: -[_MTLDevice maxTextureWidth2D] is not a plain getter here");return;}
+ for(const auto &answer:gCountAnswers) {
+  if(!getter(answer.first,&call,&offset,&width)||call!=limitsCall)continue;
+  if(width==4){uint32_t v=answer.second>UINT32_MAX?UINT32_MAX:(uint32_t)answer.second;memcpy(limits+offset,&v,4);}
+  else memcpy(limits+offset,&answer.second,8);
+  filled++;
+ }
+ NBINFO(@"native-metal: limits table: %u of %zu count answers written",filled,gCountAnswers.size());
+#else
+ (void)device;(void)base;
+#endif
 }
 
 extern "C" id native_bridge_metal_open(const char *loader,const char *cache,uint64_t registryID,void (*missing)(const char *,const char *)) {
@@ -1720,6 +1761,7 @@ extern "C" id native_bridge_metal_open(const char *loader,const char *cache,uint
   NBINFO(@"native-metal: %u of %zu Metal protocols adopted",adopted,sizeof adopt/sizeof adopt[0]);}
  objc_registerClassPair(cls);
  gDeviceObject=[cls new];
+ fillLimits(gDeviceObject,objc_getClass("_MTLDevice"));
  return gDeviceObject;
 }
 

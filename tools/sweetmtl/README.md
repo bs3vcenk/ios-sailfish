@@ -21,8 +21,21 @@ CI); it still describes the layers, the coverage and the tests. What differs her
   with `tail` over SSH; started over when past 8 MB). `SWEETMTL_TRACE=1` in `/private/var/sweetmtl/env` adds a line
   per compiled stage, render pass and command buffer.
 - **Client lists:** `test/mtltest.clients` (the test tool only), `test/maps.clients` (the one on the phone),
-  `test/apps.clients` (Maps and Weather). Photos (`MobileSlideShow`) must stay off the list for now: with a device
-  it aborts at launch in PhotosUICore's `PXGCreateContext` (a zero-sized context), see ROADMAP item 6.
+  `test/apps.clients` (Maps and Weather). Photos (`MobileSlideShow`) stays off the list: with a device it draws an
+  empty grid (ROADMAP item 6 says what its draws still need), without one it works.
+- **Metal's private limits table** (`fillLimits` in the frontend): `-[_MTLDevice limits]` points at a struct inside
+  the device object that some clients read directly (PhotosUICore takes the largest 2D texture from it and aborted
+  on 0). The offsets come from the base class's own getters at run time, and only from getters of the expected
+  shape; 28 of the 32 count answers are written on iOS 16.7.16.
+- **Pointers in shaders:** Mesa 26.3.0's ir3 sets `has_global_offset`, and `nir_lower_explicit_io` then needs
+  pointers in the address-plus-offset format (the check is an assert, off in release builds; lowered from plain
+  64-bit pointers the shader was invalid and ir3 aborted). `sg_shader.c` converts them as Turnip does. Loads through
+  a pointer compile for a5xx (an `ldg` from the 64-bit address, as its UBO loads; in `m0/mesa-a5xx-ir3.patch`),
+  stores and atomics are still refused. No draw has executed such a load yet.
+- **`m0/mesa-a5xx-ir3.patch` is part machine-written.** The hunks for the compute constant limit and for pointer
+  loads were written by an AI assistant in this port (the rest is ios-taimen's). Mesa's contribution policy asks
+  that such code be labelled and that comments and commit messages be a person's own, so they carry no comments;
+  keep that in mind before sending any of it upstream.
 - **sweetgl:** sets `CA_DISABLE_DETACHED=1` in backboardd, as ios-taimen's does, so a Metal layer's drawable stays
   in backboardd's composite (the kernel's present does not blend a swap's layers).
 - **Mesa, for the Adreno 530:** compute shaders get at most 256 vec4 of constants (`m0/mesa-a5xx-ir3.patch`). With

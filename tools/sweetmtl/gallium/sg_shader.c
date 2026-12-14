@@ -399,11 +399,14 @@ vertex_inputs(nir_shader *nir, struct sg_shader_info *info)
       info->input_locations[i] = locations[i] < 0 ? 0xffffffffu : (uint32_t)locations[i];
 }
 
-/* Whether the shader reaches memory by 64-bit address (PhysicalStorageBuffer pointers): ir3 has
- * no load/store_global for a5xx (ir3_a4xx.c leaves them NULL), so such a shader is refused here
- * instead of crashing the compiler. */
+/* Whether the shader reaches memory by 64-bit address (PhysicalStorageBuffer pointers) in a way
+ * the driver cannot compile: such a shader is refused here instead of crashing the compiler.
+ * Pixel 1: ir3 for a5xx loads through a pointer (load_global_offset, an ldg from the 64-bit
+ * address as its UBO loads are: m0/mesa-a5xx-ir3.patch; Photos's PXG shaders follow pointers
+ * from their buffers), so with `loads` those pass. Stores and atomics through a pointer have
+ * no a5xx code and stay refused. */
 static bool
-uses_global_memory(nir_shader *nir)
+uses_global_memory(nir_shader *nir, bool loads)
 {
    nir_foreach_function_impl(impl, nir) {
       nir_foreach_block(block, impl) {
@@ -411,9 +414,15 @@ uses_global_memory(nir_shader *nir)
             if (instr->type != nir_instr_type_intrinsic)
                continue;
             switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+            case nir_intrinsic_load_global_offset:
+               if (loads)
+                  break;
+               return true;
             case nir_intrinsic_load_global:
             case nir_intrinsic_load_global_constant:
+            case nir_intrinsic_load_global_constant_offset:
             case nir_intrinsic_store_global:
+            case nir_intrinsic_store_global_offset:
             case nir_intrinsic_global_atomic:
             case nir_intrinsic_global_atomic_swap:
                return true;
@@ -585,10 +594,22 @@ translate(struct sg_device *dev, const struct sg_shader_desc *d, struct sg_shade
             nir_address_format_32bit_offset);
    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_ubo | nir_var_mem_ssbo,
             nir_address_format_32bit_index_offset);
-   NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_global, nir_address_format_64bit_global);
-   if (uses_global_memory(nir)) {
-      sg_set_error("buffer-device-address (pointer) loads or stores: ir3 has no global memory "
-                   "ops for a5xx yet (plan blocker 1, an ldg/stg patch)");
+   /* A driver with has_global_offset (ir3 since Mesa 26.3.0) takes pointer accesses as an address
+    * and a 32-bit offset, and nir_lower_explicit_io then wants the pointers in that 4 x 32-bit
+    * format, as Turnip converts them. Lowered from plain 64-bit pointers the result was not
+    * valid NIR (the check is an assert, off in this build), and ir3 aborted on it: Photos died in
+    * its first vertex shader. */
+   if (nopts->has_global_offset) {
+      NIR_PASS(_, nir, nir_convert_address_format, nir_var_mem_global,
+               nir_address_format_64bit_global, nir_address_format_64bit_global_32bit_offset);
+      NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_global,
+               nir_address_format_64bit_global_32bit_offset);
+   } else {
+      NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_global, nir_address_format_64bit_global);
+   }
+   if (uses_global_memory(nir, fds != NULL && nopts->has_global_offset)) {
+      sg_set_error("buffer-device-address (pointer) stores or atomics: ir3 has no global memory "
+                   "stores for a5xx (loads through a pointer compile)");
       ralloc_free(nir);
       return NULL;
    }

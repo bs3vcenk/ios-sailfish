@@ -1,20 +1,95 @@
+diff --git a/src/freedreno/ir3/ir3_a4xx.c b/src/freedreno/ir3/ir3_a4xx.c
+index 176df6d5da2..490f938875f 100644
+--- a/src/freedreno/ir3/ir3_a4xx.c
++++ b/src/freedreno/ir3/ir3_a4xx.c
+@@ -383,7 +383,73 @@ emit_intrinsic_atomic_global(struct ir3_context *ctx, nir_intrinsic_instr *intr)
+    UNREACHABLE("Global atomic are unimplemented on A5xx");
+ }
+ 
++static void
++emit_intrinsic_load_global(struct ir3_context *ctx, nir_intrinsic_instr *intr,
++                           struct ir3_instruction **dst)
++{
++   struct ir3_builder *b = &ctx->build;
++   unsigned ncomp = nir_intrinsic_dest_components(intr);
++   struct ir3_instruction *addr64 = ir3_get_src(ctx, &intr->src[0])[0];
++   struct ir3_instruction *base_lo, *base_hi, *lo;
++   unsigned off = 0;
++
++   compile_assert(ctx, ctx->compiler->gen == 5);
++   compile_assert(ctx, intr->def.bit_size == 32);
++   compile_assert(ctx, addr64->opc == OPC_META_COLLECT &&
++                          addr64->srcs_count == 2);
++
++   base_lo = ir3_64b_get_lo(addr64);
++   base_hi = ir3_64b_get_hi(addr64);
++   lo = base_lo;
++
++   if (intr->intrinsic == nir_intrinsic_load_global_offset) {
++      nir_src *offset_src = nir_get_io_offset_src(intr);
++      unsigned shift = nir_intrinsic_offset_shift(intr);
++      uint32_t base = nir_intrinsic_base(intr);
++
++      if (nir_src_is_const(*offset_src)) {
++         off = (base + nir_src_as_uint(*offset_src)) << shift;
++      } else {
++         struct ir3_instruction *offset = ir3_get_src(ctx, offset_src)[0];
++
++         if (base)
++            offset = ir3_ADD_U(b, offset, 0, create_immed(b, base), 0);
++         if (shift)
++            offset = ir3_SHL_B(b, offset, 0, create_immed(b, shift), 0);
++         lo = ir3_ADD_S(b, lo, 0, offset, 0);
++      }
++   }
++
++   if ((off + (ncomp * 4)) > 1024) {
++      unsigned off2 = off + (ncomp * 4) - 1024;
++
++      lo = ir3_ADD_S(b, lo, 0, create_immed(b, off2), 0);
++      off -= off2;
++   }
++
++   if (lo != base_lo) {
++      struct ir3_instruction *carry = ir3_CMPS_U(b, lo, 0, base_lo, 0);
++
++      carry->cat2.condition = IR3_COND_LT;
++      base_hi = ir3_ADD_S(b, base_hi, 0, carry, 0);
++   }
++
++   struct ir3_instruction *addr = ir3_collect(b, lo, base_hi);
++
++   for (unsigned i = 0; i < ncomp; i++) {
++      struct ir3_instruction *load =
++         ir3_LDG(b, addr, 0, create_immed(b, off + i * 4), 0,
++                 create_immed(b, 1), 0);
++
++      load->cat6.type = TYPE_U32;
++      load->barrier_class = IR3_BARRIER_BUFFER_R;
++      load->barrier_conflict = IR3_BARRIER_BUFFER_W;
++      dst[i] = load;
++   }
++}
++
+ const struct ir3_context_funcs ir3_a4xx_funcs = {
++   .emit_intrinsic_load_global = emit_intrinsic_load_global,
+    .emit_intrinsic_load_ssbo = emit_intrinsic_load_ssbo,
+    .emit_intrinsic_store_ssbo = emit_intrinsic_store_ssbo,
+    .emit_intrinsic_atomic_ssbo = emit_intrinsic_atomic_ssbo,
 diff --git a/src/freedreno/ir3/ir3_compiler.c b/src/freedreno/ir3/ir3_compiler.c
-index 2f35c19f235..dccfa2b0ea4 100644
+index 2f35c19f235..a93853efe3f 100644
 --- a/src/freedreno/ir3/ir3_compiler.c
 +++ b/src/freedreno/ir3/ir3_compiler.c
-@@ -326,7 +326,10 @@ ir3_compiler_create(struct fd_device *dev, const struct fd_dev_id *dev_id,
+@@ -326,7 +326,7 @@ ir3_compiler_create(struct fd_device *dev, const struct fd_dev_id *dev_id,
        compiler->max_const_pipeline = 512;
        compiler->max_const_geom = 512;
        compiler->max_const_frag = 512;
 -      compiler->max_const_compute = 512;
-+      /* a530: a kernel with 268 vec4 of constants read garbage past c255
-+       * (image dimensions among them: wild stib writes). 256 as on a6xx.
-+       */
 +      compiler->max_const_compute = compiler->gen == 5 ? 256 : 512;
  
        /* Note: this will have to change if/when we support tess+GS on
         * earlier gen's.
-@@ -373,7 +376,10 @@ ir3_compiler_create(struct fd_device *dev, const struct fd_dev_id *dev_id,
+@@ -373,7 +373,10 @@ ir3_compiler_create(struct fd_device *dev, const struct fd_dev_id *dev_id,
  
     compiler->bool_type = (compiler->gen >= 5) ? TYPE_U16 : TYPE_U32;
     compiler->has_shared_regfile = compiler->gen >= 5;
@@ -27,21 +102,23 @@ index 2f35c19f235..dccfa2b0ea4 100644
  
     /* The driver can't request this unless preambles are supported. */
 diff --git a/src/freedreno/ir3/ir3_nir.c b/src/freedreno/ir3/ir3_nir.c
-index b98502cf37e..34e99fcb0a1 100644
+index b98502cf37e..e7de32964a1 100644
 --- a/src/freedreno/ir3/ir3_nir.c
 +++ b/src/freedreno/ir3/ir3_nir.c
-@@ -1214,6 +1214,10 @@ ir3_mem_access_size_align(nir_intrinsic_op intrin, uint8_t bytes,
+@@ -1214,6 +1214,12 @@ ir3_mem_access_size_align(nir_intrinsic_op intrin, uint8_t bytes,
     if (intrin == nir_intrinsic_load_ubo)
        bit_size = 32;
  
 +   const struct ir3_compiler *compiler = cb_data;
-+   if (intrin == nir_intrinsic_load_ssbo && compiler && compiler->gen < 6)
++   if ((intrin == nir_intrinsic_load_ssbo ||
++        intrin == nir_intrinsic_load_global_offset) &&
++       compiler && compiler->gen < 6)
 +      bit_size = 32;
 +
     return (nir_mem_access_size_align){
        .num_components = MAX2(1, MIN2(bytes / (bit_size / 8), 4)),
        .bit_size = bit_size,
-@@ -1585,6 +1589,7 @@ ir3_nir_lower_variant(struct ir3_shader_variant *so,
+@@ -1585,6 +1591,7 @@ ir3_nir_lower_variant(struct ir3_shader_variant *so,
                 nir_var_mem_global | nir_var_mem_shared |
                 nir_var_function_temp | nir_var_mem_ssbo | nir_var_mem_global,
        .callback = ir3_mem_access_size_align,
