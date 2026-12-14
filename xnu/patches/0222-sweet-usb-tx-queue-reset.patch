@@ -1,0 +1,51 @@
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+index 7e9025b..eae7f81 100644
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -541,6 +541,27 @@ ud_notify_connected(void)
+ 	ud_start_trb(EP_INT, UD_TRB_INT, UD_NOTIFY, 8, TRBCTL_NORMAL);
+ }
+ 
++/*
++ * 0222: the frames queued for a link that went away are dropped, and the IN endpoint counts as
++ * idle. Only a frame that is taken into the queue, or one that has gone out, starts the next one,
++ * so a queue left full had no way to empty: while the cable was out (or the PC asleep) for 21 s
++ * the queue filled behind the one frame in flight; the bus reset ended that transfer, and from
++ * then on every frame was refused as "queue full". The PC's DHCP requests arrived, the answers
++ * never left (ue0 rx counting, tx standing still), and the link stayed dead until the next boot.
++ */
++static void
++ud_tx_reset(void)
++{
++	lck_mtx_lock(ud.lock);
++	while (ud.txq_count > 0) {
++		mbuf_freem(ud.txq[ud.txq_head]);
++		ud.txq_head = (ud.txq_head + 1) % UD_TXQ;
++		ud.txq_count--;
++	}
++	ud.tx_busy = false;
++	lck_mtx_unlock(ud.lock);
++}
++
+ /*
+  * Bus reset, disconnect or a second SET_CONFIGURATION: the data endpoints' transfers end and the
+  * endpoints are set up again by the next SET_CONFIGURATION, which also resets their data toggles.
+@@ -560,9 +581,7 @@ ud_unconfigure(void)
+ 	ud_end_transfer(EP_RX);
+ 	ud_end_transfer(EP_TX);
+ 	ud_end_transfer(EP_INT);
+-	lck_mtx_lock(ud.lock);
+-	ud.tx_busy = false;
+-	lck_mtx_unlock(ud.lock);
++	ud_tx_reset();
+ 	ud.data_alt = 0;
+ }
+ 
+@@ -603,6 +622,7 @@ ud_configure(void)
+ 		return;
+ 	}
+ 	dwc_wr(DALEPENA, dwc_rd(DALEPENA) | (1u << EP_RX) | (1u << EP_TX) | (1u << EP_INT));
++	ud_tx_reset();          /* also when ud_unconfigure() had nothing to undo */
+ 	ud.configured = true;
+ 	ud_rx_arm();
+ 	printf("SWEET USB: %s endpoints configured\n", ud_ncm ? "NCM" : "ECM");
