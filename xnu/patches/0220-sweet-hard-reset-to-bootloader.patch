@@ -1,0 +1,116 @@
+diff --git a/bsd/dev/sweet_perf.c b/bsd/dev/sweet_perf.c
+index 610cd8c..c53af2b 100644
+--- a/bsd/dev/sweet_perf.c
++++ b/bsd/dev/sweet_perf.c
+@@ -961,20 +961,32 @@ perf_thread(void *arg, wait_result_t result)
+ 
+ /*
+  * Boot-arg sweetfastboot=SECS: SECS after boot, reboot into the bootloader's
+- * fastboot as Linux msm-poweroff does on MSM8996: both PMICs' PS_HOLD reset
+- * type to warm reset, IMEM restart_reason (0x066bf65c) = 0x77665500, then
+- * PS_HOLD (0x004ab000) = 0. So tests end
++ * fastboot as Linux msm-poweroff does on this phone: the PMICs' PS_HOLD reset
++ * types and the restart reason (below), IMEM restart_reason (0x066bf65c) =
++ * 0x77665500, then PS_HOLD (0x004ab000) = 0. So tests end
+  * without the user pressing Power+VolDown. The extra 11 s let the UFS log
+  * ring flush (every 10 s) first.
+  */
+ /*
+- * PS_HOLD low = warm reset on this PON (Linux qpnp_pon_reset_config: PS_HOLD_RST_CTL2
+- * 0x5b enable bit 7 off, wait > 3 sleep clocks, PS_HOLD_RST_CTL 0x5a type 1 =
+- * WARM_RESET, enable on). Without it the PMIC kept its default (shutdown): the
+- * phone powered off into the charging screen instead of fastboot.
++ * What PS_HOLD low does is each PON's PS_HOLD reset type (Linux
++ * qpnp_pon_reset_config: PS_HOLD_RST_CTL2 0x5b enable bit 7 off, wait > 3 sleep
++ * clocks, PS_HOLD_RST_CTL 0x5a = type, enable on). The PMIC's default is
++ * shutdown: the phone powered off into the charging screen instead of fastboot.
++ *
++ * 0220: the type is the one Android uses on this phone. The device tree's
++ * PM8994 PON has qcom,store-hard-reset-reason, and with that msm-poweroff
++ * restarts into the bootloader by a HARD reset (type 7; the PMI8994, a
++ * secondary PON with qcom,hard-reset-poweroff-type = 4, shuts down and comes
++ * back with the PM8994's power-on sequence) and leaves the reason in the
++ * PM8994's SOFT_RB_SPARE (0x88f bits 7:2, 2 = bootloader), where the
++ * bootloader reads it after a cold start. Until 0219 this was a warm reset
++ * (type 1 on both) with only the IMEM cookie, which Android keeps for download
++ * mode: all rails and clocks stay as the kernel left them, and about three
++ * restarts in ten ended with the phone off. Boot-arg sweetwarmreset=1 is the
++ * old way.
+  */
+ static void
+-pon_warm_reset(uint16_t ppid)
++pon_reset_type(uint16_t ppid, uint8_t type)
+ {
+ 	/*
+ 	 * 0203: one of the three writes can fail (seen once in six runs, kff1:
+@@ -986,13 +998,13 @@ pon_warm_reset(uint16_t ppid)
+ 		uint8_t ctl = 0xff, ctl2 = 0xff;
+ 		bool ok = sweet_pmic_write(ppid, 0x5b, 0x00);
+ 		delay(500);
+-		ok = ok && sweet_pmic_write(ppid, 0x5a, 0x01);
++		ok = ok && sweet_pmic_write(ppid, 0x5a, type);
+ 		ok = ok && sweet_pmic_write(ppid, 0x5b, 0x80);
+ 		delay(500);
+ 		bool rd = sweet_pmic_read(ppid, 0x5a, &ctl) && sweet_pmic_read(ppid, 0x5b, &ctl2);
+-		bool set = ok && rd && (ctl & 0x0f) == 0x01 && (ctl2 & 0x80);
+-		printf("SWEET FASTBOOT: PON %#x PS_HOLD reset %s: ctl %#x ctl2 %#x%s\n", ppid,
+-		    ok ? "warm" : "write FAILED", ctl, ctl2, set ? "" : ", again");
++		bool set = ok && rd && (ctl & 0x0f) == type && (ctl2 & 0x80);
++		printf("SWEET FASTBOOT: PON %#x PS_HOLD reset type %u%s: ctl %#x ctl2 %#x%s\n", ppid, type,
++		    ok ? "" : " write FAILED", ctl, ctl2, set ? "" : ", again");
+ 		if (set) {
+ 			return;
+ 		}
+@@ -1000,6 +1012,36 @@ pon_warm_reset(uint16_t ppid)
+ 	}
+ }
+ 
++/* The reason for the bootloader after a hard reset: PM8994 SOFT_RB_SPARE bits 7:2 (2 = bootloader). */
++static void
++pon_restart_reason(uint8_t reason)
++{
++	for (int attempt = 0; attempt < 8; attempt++) {
++		uint8_t v = 0, r = 0xff;
++		bool ok = sweet_pmic_read(0x008, 0x8f, &v) && sweet_pmic_write(0x008, 0x8f, (uint8_t)((v & 0x03) | (reason << 2))) &&
++		    sweet_pmic_read(0x008, 0x8f, &r);
++		bool set = ok && (r >> 2) == reason;
++		printf("SWEET FASTBOOT: PON 0x8 restart reason %u: spare %#x -> %#x%s\n", reason, v, r, set ? "" : ", again");
++		if (set) {
++			return;
++		}
++		delay(20000);
++	}
++}
++
++static void
++pon_reset_setup(bool warm)
++{
++	if (warm) {
++		pon_reset_type(0x008, 1);       /* PM8994 (SID 0) */
++		pon_reset_type(0x208, 1);       /* PMI8994 (SID 2, qcom,secondary-pon-reset) */
++	} else {
++		pon_reset_type(0x008, 7);
++		pon_reset_type(0x208, 4);
++		pon_restart_reason(2);
++	}
++}
++
+ void sweet_perf_fastboot_now(void);
+ extern void sweet_usb_disconnect(void);
+ static void
+@@ -1014,10 +1056,12 @@ fastboot_thread(void *arg, wait_result_t result)
+ void
+ sweet_perf_fastboot_now(void)
+ {
+-	pon_warm_reset(0x008);  /* PM8994 (SID 0) */
+-	pon_warm_reset(0x208);  /* PMI8994 (SID 2, qcom,secondary-pon-reset) */
+-	printf("SWEET FASTBOOT: rebooting to fastboot in 11 s\n");
++	uint32_t warm = 0;
++	(void)PE_parse_boot_argn("sweetwarmreset", &warm, sizeof(warm));
++	pon_reset_setup(warm != 0);
++	printf("SWEET FASTBOOT: rebooting to fastboot in 11 s (%s reset)\n", warm ? "warm" : "hard");
+ 	perf_wait(11);
++	pon_reset_setup(warm != 0);     /* again: 11 s is long enough for something to have changed them */
+ 	vm_offset_t imem = ml_io_map(0x066bf000, 0x1000);
+ 	vm_offset_t pshold = ml_io_map(0x004ab000, 0x1000);
+ 	if (imem == 0 || pshold == 0) {
