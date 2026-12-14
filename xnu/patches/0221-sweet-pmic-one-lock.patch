@@ -1,0 +1,43 @@
+diff --git a/bsd/dev/sweet_keys.c b/bsd/dev/sweet_keys.c
+index a822a9b..1bdba05 100644
+--- a/bsd/dev/sweet_keys.c
++++ b/bsd/dev/sweet_keys.c
+@@ -96,10 +96,27 @@ keys_obs_read(vm_offset_t obs, uint16_t addr, uint8_t *out)
+ 	return false;
+ }
+ 
++/*
++ * One lock for every command to the arbiter, whatever the peripheral (Linux
++ * spmi-pmic-arb: pa->lock around each read and write). Until 0221 the key poll
++ * below, every 20 ms, went past it: a read elsewhere that overlapped one came
++ * back as done with 0 in the data (in 7 of 24 boots one of sweet_perf's six S11
++ * identity reads, and five of those boots then ran with the perf cluster at
++ * 883 MHz and the CBF on GPLL0, "S11 below 905 mV or unknown"), or failed.
++ */
++static LCK_GRP_DECLARE(sweet_pmic_grp, "sweet_pmic");
++static LCK_MTX_DECLARE(sweet_pmic_lock, &sweet_pmic_grp);
++
+ static bool
+ keys_read(uint16_t apid, uint16_t addr, uint8_t *out)
+ {
+-	return apid != KEYS_NO_APID && keys_obs_read(keys_obs, addr, out);
++	if (apid == KEYS_NO_APID) {
++		return false;
++	}
++	lck_mtx_lock(&sweet_pmic_lock);
++	bool ok = keys_obs_read(keys_obs, addr, out);
++	lck_mtx_unlock(&sweet_pmic_lock);
++	return ok;
+ }
+ 
+ /*
+@@ -107,9 +124,6 @@ keys_read(uint16_t apid, uint16_t addr, uint8_t *out)
+  * ppid = SID << 8 | peripheral. Observer pages are mapped once per
+  * peripheral (io map space is small); 32 peripherals at most.
+  */
+-static LCK_GRP_DECLARE(sweet_pmic_grp, "sweet_pmic");
+-static LCK_MTX_DECLARE(sweet_pmic_lock, &sweet_pmic_grp);
+-
+ bool
+ sweet_pmic_read(uint16_t ppid, uint8_t addr, uint8_t *out)
+ {
