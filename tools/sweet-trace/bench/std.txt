@@ -25,7 +25,7 @@ cpubench
 swipe 130 700 620 700 250
 wait 1500
 stat cpubench
-tap 460 1000
+tap 462 648
 wait 5000
 shot
 stat settings-open

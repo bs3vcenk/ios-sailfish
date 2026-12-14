@@ -65,6 +65,25 @@ void sgl_Clear(void *rctx, GLbitfield mask);
 void sgl_BindFramebufferEXT(void *rctx, GLenum target, GLuint framebuffer);
 void sgl_DeleteTextures(void *rctx, GLsizei n, const GLuint *textures);
 void sgl_PixelStorei(void *rctx, GLenum pname, GLint param);
+void sgl_UseProgramObjectARB(void *rctx, GLhandleARB program);
+void sgl_Viewport(void *rctx, GLint x, GLint y, GLsizei width, GLsizei height);
+void sgl_Scissor(void *rctx, GLint x, GLint y, GLsizei width, GLsizei height);
+void sgl_Enable(void *rctx, GLenum cap);
+void sgl_Disable(void *rctx, GLenum cap);
+void sgl_ActiveTexture(void *rctx, GLenum texture);
+void sgl_VertexAttribPointerARB(void *rctx, GLuint index, GLint size, GLenum type, GLboolean normalized, GLsizei stride,
+    const void *pointer);
+void sgl_EnableVertexAttribArrayARB(void *rctx, GLuint index);
+void sgl_DisableVertexAttribArrayARB(void *rctx, GLuint index);
+void sgl_BindBuffer(void *rctx, GLenum target, GLuint buffer);
+void sgl_DeleteBuffers(void *rctx, GLsizei n, const GLuint *buffers);
+void sgl_BindVertexArray(void *rctx, GLuint array);
+void sgl_UniformMatrix4fv(void *rctx, GLint location, GLsizei count, GLboolean transpose, const GLfloat *value);
+void sgl_ProgramUniformMatrix4fv(void *rctx, GLuint program, GLint location, GLsizei count, GLboolean transpose,
+    const GLfloat *value);
+void sgl_Uniform1i(void *rctx, GLint location, GLint v0);
+void sgl_Uniform1iv(void *rctx, GLint location, GLsizei count, const GLint *value);
+void sgl_DeleteFramebuffersEXT(void *rctx, GLsizei n, const GLuint *framebuffers);
 void sgl_DrawArrays(void *rctx, GLenum mode, GLint first, GLsizei count);
 void sgl_DrawElements(void *rctx, GLenum mode, GLsizei count, GLenum type, const void *indices);
 

@@ -28,7 +28,12 @@ special = {n: 'sgl_' + n[2:] for n in (
     'glGetHandleARB', 'glDiscardFramebufferEXT', 'glGetShaderPrecisionFormatOES',
     'glReleaseShaderCompilerOES', 'glShaderBinaryOES', 'glGetIntegerIndexedv', 'glTexImage2D',
     'glFinishObjectAPPLE', 'glTestObjectAPPLE', 'glFlush', 'glGetString', 'glCompileShaderARB', 'glLinkProgramARB', 'glShaderSourceARB',
-    'glDrawArrays', 'glDrawElements', 'glPixelStorei', 'glBindTexture', 'glDeleteTextures', 'glTexSubImage2D', 'glFramebufferTexture2DEXT', 'glTexParameteri', 'glClear', 'glBindFramebufferEXT')}
+    'glDrawArrays', 'glDrawElements', 'glPixelStorei', 'glBindTexture', 'glDeleteTextures', 'glTexSubImage2D', 'glFramebufferTexture2DEXT', 'glTexParameteri', 'glClear', 'glBindFramebufferEXT',
+    # state eagl.c keeps for its draw path instead of asking Mesa (its "shadows")
+    'glUseProgramObjectARB', 'glViewport', 'glScissor', 'glEnable', 'glDisable', 'glActiveTexture',
+    'glVertexAttribPointerARB', 'glEnableVertexAttribArrayARB', 'glDisableVertexAttribArrayARB', 'glBindBuffer',
+    'glDeleteBuffers', 'glBindVertexArray', 'glUniformMatrix4fv', 'glProgramUniformMatrix4fv', 'glUniform1i',
+    'glUniform1iv', 'glDeleteFramebuffersEXT')}
 
 
 # write pixels without passing eagl.c's draw / clear hooks: its unflushed-box list gives up (sgl_dirty_all)

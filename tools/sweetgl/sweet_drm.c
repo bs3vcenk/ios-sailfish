@@ -487,6 +487,29 @@ sweet_drm_import_iosurface(uint32_t surface_id, uint64_t map, uint32_t *handle, 
 	return 0;
 }
 
+/*
+ * Frame marks (xnu 0219, SweetGPU selector 17): the EAGL layer ends a frame
+ * without waiting for Mesa's driver thread and tells the kernel which frame
+ * it flushed (submitted 0) and, from the driver thread, when that frame's
+ * last submit is in (submitted 1); the kernel shows a swap only then.
+ * sweet_drm_frame_marks(): whether this kernel has them (older ones do not).
+ */
+int
+sweet_drm_frame_marks(void)
+{
+	uint64_t in[2] = {0, 0};
+	return conn && IOConnectCallScalarMethod(conn, 17, in, 2, NULL, NULL) == KERN_SUCCESS;
+}
+
+void
+sweet_drm_frame_mark(uint64_t number, int submitted)
+{
+	uint64_t in[2] = {number, submitted ? 1 : 0};
+	if (conn) {
+		(void)IOConnectCallScalarMethod(conn, 17, in, 2, NULL, NULL);
+	}
+}
+
 static drmVersion version = {
 	.version_major = 1, .version_minor = 7, .version_patchlevel = 0,
 	.name_len = 3, .name = "msm", .date_len = 0, .date = "", .desc_len = 0, .desc = "",

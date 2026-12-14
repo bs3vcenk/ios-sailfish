@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Analyse a SWEET trace (xnu 0203): frame pacing, CPU time per thread and per frame, call trees.
-  trace.py DIR [--tag N] [--kernel KERNEL] [--gl DYLIB] [--tree NAME_OR_TID ...] [--min PCT] [--frames]
+  trace.py DIR [--tag N] [--kernel KERNEL] [--gl DYLIB] [--tree NAME_OR_TID ...] [--root SYMBOL] [--min PCT] [--frames]
 DIR holds NN-TRCM-N.bin and NN-TRCE-N.bin from dump-pull.py."""
 import argparse, array, bisect, collections, glob, os, pickle, re, struct, subprocess, sys
 
@@ -18,6 +18,7 @@ ap.add_argument('--from-ms', type=float, default=None)
 ap.add_argument('--to-ms', type=float, default=None)
 ap.add_argument('--flat', type=int, default=40)
 ap.add_argument('--all', action='append', default=[])
+ap.add_argument('--root', default=None, help='with --tree: cut every stack to start at this symbol (substring); samples without it are left out')
 ap.add_argument('--q', action='append', default=[], help='TID:must,!mustnot,... inclusive symbols of matching samples')
 a = ap.parse_args()
 
@@ -122,7 +123,9 @@ def find_gl_base():
                 w = struct.unpack_from('<I', data, toff + off)[0]
                 ok += (w & 0xfc000000) == 0x94000000 or (w & 0xfffffc1f) == 0xd63f0000
         best = max(best, (ok, base))
-    return best[1] if best[0] > len(rets) * 0.5 else 0
+    if os.environ.get('SWEET_TRACE_DEBUG'):
+        print(f'sweetgl base: {best[0]} of {len(rets)} return addresses fit at {best[1]:#x}')
+    return best[1] if best[0] > len(rets) * 0.3 else 0
 
 
 gl_base = find_gl_base()
@@ -206,7 +209,7 @@ for tid, t in run.most_common(a.top):
     print(f'  {ms(t) / dur * 1000:7.1f} ms/s  {tname(tid) if tid in threads else procs.get(tpid[tid], ("pid%d" % tpid[tid],))[0] + "/" + str(tid)}')
 
 # ---- frames
-EV = {1: 'vsync', 2: 'swap', 3: 'present>', 4: 'present<', 5: 'submit', 6: 'wait>', 7: 'wait<', 8: 'touch', 9: 'fence', 10: 'mark', 11: 'trace'}
+EV = {1: 'vsync', 2: 'swap', 3: 'present>', 4: 'present<', 5: 'submit', 6: 'wait>', 7: 'wait<', 8: 'touch', 9: 'fence', 10: 'mark', 11: 'trace', 12: 'frame>', 13: 'frame<'}
 swaps = [e for e in events if e[1] == 2]
 if len(swaps) > 2:
     gaps = [ms(swaps[j + 1][0] - swaps[j][0]) for j in range(len(swaps) - 1)]
@@ -320,6 +323,9 @@ for want in sel:
     selfc, incl = collections.Counter(), collections.Counter()
     for s in ss:
         st = stack_of(s)
+        if a.root:
+            k = next((j for j, f in enumerate(st) if a.root in f), None)
+            st = st[k:] if k is not None else None
         if not st:
             continue
         selfc[st[-1]] += 1

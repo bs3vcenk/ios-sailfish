@@ -1,0 +1,607 @@
+diff --git a/bsd/dev/sailfish_wlan.c b/bsd/dev/sailfish_wlan.c
+index 09953e7..56fdda4 100644
+--- a/bsd/dev/sailfish_wlan.c
++++ b/bsd/dev/sailfish_wlan.c
+@@ -795,7 +795,13 @@ static bool
+ wl_wait(struct wl_ce *tx, struct wl_ce *rx, uint32_t *rlen, uint32_t ms)
+ {
+ 	bool sent = tx == NULL, got = rx == NULL;
+-	for (uint32_t us = 0; us < ms * 1000 && !(sent && got); us += 10) {
++	/*
++	 * 0219: 10 us steps for the first 2 ms (a descriptor normally goes out in ~9 us), then
++	 * 1 ms steps. Every step is a thread block: a full second in 10 us steps was 3 s of wall
++	 * time and 100000 context switches (g60 base1 trace: a quarter of a core while the
++	 * firmware was dead).
++	 */
++	for (uint32_t us = 0, step = 10; us < ms * 1000 && !(sent && got); us += step) {
+ 		if (!wl_link("ce wait")) {
+ 			return false;
+ 		}
+@@ -808,7 +814,8 @@ wl_wait(struct wl_ce *tx, struct wl_ce *rx, uint32_t *rlen, uint32_t ms)
+ 			}
+ 		}
+ 		if (!(sent && got)) {
+-			delay(10);
++			step = us < 2000 ? 10 : 1000;
++			delay(step);
+ 		}
+ 	}
+ 	return sent && got;
+@@ -1578,6 +1585,16 @@ wl_htc_send(struct wl_ce *c, uint8_t eid, uint32_t len)
+ {
+ 	uint32_t off = D_TX + (c == &ce3 ? 0x800u : c == &ce4 ? 0x1000u : 0);
+ 	volatile uint8_t *h = (volatile uint8_t *)(wl_dma + off);
++	/*
++	 * 0219: FW_IND bit 0 (event pending) after a send that timed out: the firmware has
++	 * crashed and takes nothing more. Every later frame waited its full second here
++	 * (base1: the chip died at 94 C during boot, the network stack kept sending). Now
++	 * they fail at once; the chip stays down until the next boot.
++	 */
++	static bool fw_dead;
++	if (fw_dead) {
++		return false;
++	}
+ 	if (eid == wl_wmi_ep) {
+ 		for (int i = 0; i < 2000 && !wl_credits; i++) {
+ 			(void)wl_htc_poll(1);   /* credit reports come back in rx trailers */
+@@ -1600,6 +1617,11 @@ wl_htc_send(struct wl_ce *c, uint8_t eid, uint32_t len)
+ 	if (!wl_wait(c, NULL, &got, 1000)) {
+ 		printf("SAILFISH WLAN: HTC send on ep %u FAILED\n", eid);
+ 		wl_ce_dump("htc tx", c);
++		if (wl_link("htc send") && (rd(wl_bar, Q_FW_IND) & 1u)) {
++			fw_dead = true;
++			printf("SAILFISH WLAN: the firmware has crashed (fw_ind %#x): no more transmits until the next boot\n",
++			    rd(wl_bar, Q_FW_IND));
++		}
+ 		return false;
+ 	}
+ 	return true;
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+index 09556b0..1e34653 100644
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -1807,6 +1807,69 @@ sweet_gpu_submit(const struct sweet_gpu_ib *ib, uint32_t n, uint32_t *seqno)
+ 	return ret;
+ }
+ 
++/* 0219 frame marks (sweet_gpu.h) */
++static uint64_t g_frame_want, g_frame_have;
++static uint32_t g_frame_late;
++
++void
++sweet_gpu_frame_mark(uint64_t number, bool submitted)
++{
++	lck_mtx_lock(&sweet_gpu_vm_lock);
++	if (!submitted) {
++		if (number > g_frame_want) {
++			g_frame_want = number;
++		}
++	} else if (number > g_frame_have) {
++		g_frame_have = number;
++		thread_wakeup((event_t)&g_frame_have);
++	}
++	lck_mtx_unlock(&sweet_gpu_vm_lock);
++}
++
++void
++sweet_gpu_frame_reset(void)
++{
++	lck_mtx_lock(&sweet_gpu_vm_lock);
++	g_frame_want = g_frame_have = 0;
++	thread_wakeup((event_t)&g_frame_have);
++	lck_mtx_unlock(&sweet_gpu_vm_lock);
++}
++
++uint64_t
++sweet_gpu_frame_wanted(void)
++{
++	return g_frame_want;
++}
++
++bool
++sweet_gpu_frame_wait(uint64_t number, uint32_t timeout_ms)
++{
++	uint64_t deadline;
++	bool ok = true, waited = false;
++	clock_interval_to_deadline(timeout_ms, NSEC_PER_MSEC, &deadline);
++	lck_mtx_lock(&sweet_gpu_vm_lock);
++	/* a number above what is wanted now: the client restarted its count (sweet_gpu_frame_reset) */
++	while (g_frame_have < number && number <= g_frame_want) {
++		if (!waited) {
++			waited = true;
++			sweet_trace_event(12, number, g_frame_have);
++		}
++		if (mach_absolute_time() >= deadline) {
++			ok = false;
++			break;
++		}
++		(void)lck_mtx_sleep_deadline(&sweet_gpu_vm_lock, LCK_SLEEP_DEFAULT, (event_t)&g_frame_have, THREAD_UNINT, deadline);
++	}
++	if (!ok && g_frame_late++ < 20) {
++		printf("SWEET GPU: frame %llu not submitted after %u ms (have %llu): shown as it is\n", number, timeout_ms, g_frame_have);
++	}
++	lck_mtx_unlock(&sweet_gpu_vm_lock);
++	if (waited) {
++		sweet_trace_event(13, number, ok);
++	}
++	return ok;
++}
++
+ int
+ sweet_gpu_wait(uint32_t seqno, uint32_t timeout_ms)
+ {
+diff --git a/bsd/dev/sweet_gpu.h b/bsd/dev/sweet_gpu.h
+index 74eeae6..8b239bf 100644
+--- a/bsd/dev/sweet_gpu.h
++++ b/bsd/dev/sweet_gpu.h
+@@ -91,6 +91,19 @@ int sweet_gpu_submit(const struct sweet_gpu_ib *ib, uint32_t n, uint32_t *seqno)
+  */
+ int sweet_gpu_wait(uint32_t seqno, uint32_t timeout_ms);
+ 
++/*
++ * 0219 frame marks. The GL library ends a frame without waiting for its driver
++ * thread (tools/sweetgl sgl_Flush): it numbers the frame, tells the kernel the
++ * number at once (flushed) and again from the driver thread when the frame's
++ * last submit is in the ring (submitted). A swap is shown only when everything
++ * flushed before it has been submitted: sweet_gpu_frame_wanted() at the swap,
++ * sweet_gpu_frame_wait() before the present (false: timed out).
++ */
++void sweet_gpu_frame_mark(uint64_t number, bool submitted);
++void sweet_gpu_frame_reset(void);
++uint64_t sweet_gpu_frame_wanted(void);
++bool sweet_gpu_frame_wait(uint64_t number, uint32_t timeout_ms);
++
+ struct sweet_gpu_info {
+ 	uint32_t chip_id;               /* core << 24 | major << 16 | minor << 8 | patch */
+ 	uint32_t gmem_size;
+diff --git a/bsd/dev/sweet_perf.c b/bsd/dev/sweet_perf.c
+index 7a0fae9..610cd8c 100644
+--- a/bsd/dev/sweet_perf.c
++++ b/bsd/dev/sweet_perf.c
+@@ -1040,13 +1040,19 @@ sweet_perf_fastboot_now(void)
+  * (backboardd's CoreAnimation render thread: ~30 ms of CPU a frame, 0198
+  * profile). XNU sees four equal cores, so it lands on the pwr cluster (CPU
+  * 0/1, <= 1593.6 MHz) as often as on the perf cluster (CPU 2/3, <= 2150.4).
+- * Bind it to the perf cluster on its first submit, CPU 3 and 2 in turn, as
+- * ios-sweet_k6a 0203/0217 do for the A76s. thread_bind returns the earlier
+- * binding: a thread bound already (by us or anyone) is put back as it was.
+- * Boot-arg sweetbindfast=0 turns it off.
++ * thread_bind returns the earlier binding: a thread bound already (by us or
++ * anyone) is put back as it was. Boot-arg sweetbindfast=0 turns it off.
++ *
++ * 0219: the GL driver now submits from a thread of its own (Mesa's threaded
++ * context, tools/sweetgl), so the thread bound is the one that swaps frames
++ * (SweetFramebuffer.cpp), always to CPU 3. Submitting threads are no longer
++ * bound: the scheduler steers them by priority (osfmk/kern/sched_prim.c
++ * choose_processor), which leaves CPU 2 to the app's main thread while a
++ * finger is down.
+  */
+ static int perf_bindfast = -1;
+ static uint32_t perf_bound_n;
++int sweet_sched_steer = 1;              /* boot-arg sweetsched=0: no steering by priority (sched_prim.c) */
+ 
+ void sweet_perf_bind_fast(void);
+ void
+@@ -1060,19 +1066,18 @@ sweet_perf_bind_fast(void)
+ 	if (perf_bindfast == 0 || ml_get_cpu_count() < 4) {
+ 		return;
+ 	}
+-	uint32_t n = os_atomic_load(&perf_bound_n, relaxed);
+-	int cpu = (n & 1) ? 2 : 3;
++	const int cpu = 3;
+ 	processor_t prev = thread_bind(cpu_to_processor(cpu));
+ 	if (prev != PROCESSOR_NULL) {
+ 		thread_bind(prev);
+ 		return;
+ 	}
+-	n = os_atomic_inc_orig(&perf_bound_n, relaxed);
++	uint32_t n = os_atomic_inc_orig(&perf_bound_n, relaxed);
+ 	thread_block(THREAD_CONTINUE_NULL);	/* migrate now */
+ 	if (n < 24) {
+ 		char name[32];
+ 		proc_selfname(name, sizeof(name));
+-		printf("SWEET PERF: GPU thread %u of %s bound to CPU %d (now on %d)\n", n + 1, name, cpu,
++		printf("SWEET PERF: display thread %u of %s bound to CPU %d (now on %d)\n", n + 1, name, cpu,
+ 		    cpu_number());
+ 	}
+ }
+@@ -1081,6 +1086,7 @@ void
+ sweet_perf_init(void)
+ {
+ 	int fastboot = 0, resetfb = 0;
++	(void)PE_parse_boot_argn("sweetsched", &sweet_sched_steer, sizeof(sweet_sched_steer));
+ 	/*
+ 	 * Boot-arg sweetresetfb=1: any later reset (panic, watchdog) enters
+ 	 * fastboot instead of booting Linux, which would overwrite the panic
+diff --git a/bsd/dev/sweet_thermal.c b/bsd/dev/sweet_thermal.c
+index 8a8b617..faf51e1 100644
+--- a/bsd/dev/sweet_thermal.c
++++ b/bsd/dev/sweet_thermal.c
+@@ -168,7 +168,8 @@ therm_apply(int from, int to, int t, int which)
+ 
+ /*
+  * Interactive boost (0203, boot-args sweetiboost=PERF_MHZ and
+- * sweetiboostpwr=PWR_MHZ, e.g. 1824 and 1478; off without them).
++ * sweetiboostpwr=PWR_MHZ; since 0219 on by default at 2150 and 1593,
++ * sweetiboost=0 turns it off).
+  *
+  * At the nominal clocks the apps' main threads miss frames of their own
+  * (std2 traces: SpringBoard p90 17.3 ms of CPU a frame while paging the
+@@ -180,11 +181,21 @@ therm_apply(int from, int to, int t, int which)
+  * frames keep coming (a fling, an app opening). Then back to the boot
+  * clocks and 905 mV.
+  *
+- * Only at thermal level 0 with the display on and below `up` - 5 C; at
+- * `up` the boost goes first (and stays off until `down`), then the thermal
+- * steps follow as before. A touch wakes the governor thread at once
+- * (sweet_thermal_touch) so the clocks are up within the first frames.
++ * Only at thermal level 0 with the display on. A touch wakes the governor
++ * thread at once (sweet_thermal_touch) so the clocks are up within the first
++ * frames.
++ *
++ * 0219: at the full clocks one busy core heats its sensor by 10 C and more
++ * in half a second (87 -> 95 -> 103 C in consecutive 500 ms readings with
++ * sweettherm_up=950: over `hard`, level 5, and the next 20 s of animation at
++ * 576-1036 MHz). So while a boost is on the sensors are read every 100 ms,
++ * and the boost has a ceiling of its own, `up` or 5 C below `hard`,
++ * whichever is lower: it starts 5 C or more below the ceiling, drops to
++ * 1824 / 1478 MHz from 6 C below it (back to the full clocks 12 C below),
++ * and ends at the ceiling until the SoC is 7 C below it (or below `down`).
++ * Then the thermal steps follow as before.
+  */
++#define IBOOST_SAMPLE_MS 100u
+ #define IBOOST_TOUCH_MS 1500u
+ #define IBOOST_ANIM_MS  6000u
+ extern int sweet_perf_quiet;                    /* sweet_perf.c: no progress lines from the clock steps */
+@@ -332,13 +343,15 @@ therm_thread(void *arg, wait_result_t result)
+ 	int level = 0, since = 0, tick = 0, wait = 0, applied = 0, idlelow = 1;
+ 	bool active = false;
+ 	(void)PE_parse_boot_argn("sweetidlelow", &idlelow, sizeof(idlelow));
+-	uint32_t ib_perf = 0, ib_pwr = 0, ib_count = 0;
++	/* 0219: on by default at the full clocks; sweetiboost=0 turns it off */
++	uint32_t ib_perf = 2150, ib_pwr = 1593, ib_count = 0, ib_cur = 0;
+ 	(void)PE_parse_boot_argn("sweetiboost", &ib_perf, sizeof(ib_perf));
+ 	(void)PE_parse_boot_argn("sweetiboostpwr", &ib_pwr, sizeof(ib_pwr));
+ 	uint32_t bb_s = 75;
+ 	uint64_t bb_t0 = mach_absolute_time();
+ 	(void)PE_parse_boot_argn("sweetbootboost", &bb_s, sizeof(bb_s));
+-	bool ib_hot = false;
++	bool ib_hot = false, ib_warm = false;
++	int ib_top = MIN(up, hard - 50);
+ 	uint64_t next_full = 0, tick_abs, ib_swaps = 0, ib_swaps_at = 0;
+ 	int ib_fps = 0, which = 0, t = TS_INVALID;
+ 	nanoseconds_to_absolutetime(500 * NSEC_PER_MSEC, &tick_abs);
+@@ -426,29 +439,42 @@ therm_thread(void *arg, wait_result_t result)
+ 		 * for the first seconds after boot, when every daemon starts at once and all four cores
+ 		 * are busy for a minute (the wallpaper came 69 s after boot: PosterBoard queued behind
+ 		 * the others, then its extensions missed launchd's 5 s check-in and were started again).
+-		 * Same thermal conditions as the interactive boost; sweetiboost's clocks if given.
++		 * Same thermal conditions as the interactive boost, at 1824 / 1478 MHz.
+ 		 */
+ 		uint64_t up_ns;
+ 		absolutetime_to_nanoseconds(mach_absolute_time() - bb_t0, &up_ns);  /* since this thread began: the counter also runs in the boot loader */
+ 		bool in_boot = bb_s != 0 && up_ns < (uint64_t)bb_s * NSEC_PER_SEC;
+-		uint32_t e_perf = ib_perf ? ib_perf : ((in_boot || therm_ib_on) ? 1824u : 0);
+-		uint32_t e_pwr = ib_perf ? ib_pwr : ((in_boot || therm_ib_on) ? 1478u : 0);
+-		if (active && e_perf > lvl_perf[0] && t != TS_INVALID) {
++		/*
++		 * 0219: the touch boost is on by default now, at the full clocks, and the boot boost
++		 * keeps its own lower ones (all four cores are busy then: 1824/1478 reached 95 C).
++		 * So the clocks wanted can change while a boost is on (ib_cur = what is set).
++		 */
++		if (!full && therm_ib_on) {
++			ts_sample();    /* boosted: a fresh reading every IBOOST_SAMPLE_MS for the ceiling below */
++			t = ts_hottest(&which);
++		}
++		uint64_t idle_ns;
++		absolutetime_to_nanoseconds(mach_absolute_time() - sweet_touch_stamp, &idle_ns);
++		bool touched = ib_perf != 0 && sweet_touch_stamp != 0 && (idle_ns < IBOOST_TOUCH_MS * NSEC_PER_MSEC ||
++		    (idle_ns < IBOOST_ANIM_MS * NSEC_PER_MSEC && ib_fps >= 20));
++		if (t != TS_INVALID) {
++			ib_warm = t >= ib_top - 60 || (ib_warm && t >= ib_top - 120);
++		}
++		uint32_t e_perf = touched ? (ib_warm ? MIN(ib_perf, 1824u) : ib_perf) : in_boot ? 1824u : 0;
++		uint32_t e_pwr = touched ? (ib_warm ? MIN(ib_pwr, 1478u) : ib_pwr) : in_boot ? 1478u : 0;
++		if (active && (ib_perf > lvl_perf[0] || in_boot || therm_ib_on) && t != TS_INVALID) {
+ 			uint32_t bpwr = e_pwr > lvl_pwr[0] ? MIN(e_pwr, 1593u) : lvl_pwr[0];
+-			uint32_t bperf = MIN(e_perf, 2150u);
+-			uint64_t idle_ns;
+-			absolutetime_to_nanoseconds(mach_absolute_time() - sweet_touch_stamp, &idle_ns);
+-			bool used = in_boot || (ib_perf != 0 && sweet_touch_stamp != 0 && (idle_ns < IBOOST_TOUCH_MS * NSEC_PER_MSEC ||
+-			    (idle_ns < IBOOST_ANIM_MS * NSEC_PER_MSEC && ib_fps >= 20)));
+-			if (t >= up) {
++			uint32_t bperf = MAX(MIN(e_perf, 2150u), lvl_perf[0]);
++			bool used = (touched || in_boot) && bperf > lvl_perf[0];
++			if (t >= ib_top) {
+ 				ib_hot = true;
+-			} else if (t < down) {
++			} else if (t < MIN(down, ib_top - 70)) {
+ 				ib_hot = false;
+ 			}
+ 			bool want = used && applied == 0 && !therm_low && sweet_display_on && !ib_hot &&
+-			    (therm_ib_on || t < up - 50);
++			    (therm_ib_on || t < ib_top - 50);
+ 			therm_ib_armed = applied == 0 && !therm_low && sweet_display_on && !ib_hot;
+-			if (want != (therm_ib_on != 0)) {
++			if (want != (therm_ib_on != 0) || (want && bperf != ib_cur)) {
+ 				sweet_perf_quiet = ib_count >= 3;       /* the first three in full, then one line each */
+ 				bool ok = true;
+ 				if (want) {
+@@ -468,11 +494,13 @@ therm_thread(void *arg, wait_result_t result)
+ 						printf("SWEET THERMAL: interactive boost failed (rail or PLL), off for this boot\n");
+ 					} else {
+ 						ib_count++;
++						ib_cur = bperf;
+ 					}
+ 				} else {
+ 					(void)sweet_perf_set_mhz(0, lvl_pwr[0]);
+ 					(void)sweet_perf_set_mhz(1, lvl_perf[0]);
+ 					(void)sweet_perf_set_volt(false);
++					ib_cur = 0;
+ 					since = 0;      /* the thermal step, if it is still hot, after another 2 s */
+ 				}
+ 				therm_ib_on = want && ok;
+@@ -488,7 +516,13 @@ therm_thread(void *arg, wait_result_t result)
+ 		}
+ 		uint64_t nowb = mach_absolute_time();
+ 		if (nowb < next_full) {
+-			(void)assert_wait_deadline(&therm_wait_chan, THREAD_UNINT, next_full);
++			uint64_t wake = next_full;
++			if (therm_ib_on) {
++				uint64_t fast;
++				nanoseconds_to_absolutetime(IBOOST_SAMPLE_MS * NSEC_PER_MSEC, &fast);
++				wake = MIN(wake, nowb + fast);
++			}
++			(void)assert_wait_deadline(&therm_wait_chan, THREAD_UNINT, wake);
+ 			thread_block(THREAD_CONTINUE_NULL);
+ 		}
+ 	}
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 7cec364..258fdfd 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -103,6 +103,7 @@ extern "C" vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
+ extern "C" uint64_t sweet_fb_stat_swaps, sweet_fb_stat_presents, sweet_fb_stat_present_abs;
+ /* 0203 tracer (osfmk/arm64/sleh.c) and raw dump area (bsd/dev/sweet_ufs.c) */
+ extern "C" void sweet_trace_event(uint32_t id, uint64_t a0, uint64_t a1);
++extern "C" void sweet_perf_bind_fast(void);      /* bsd/dev/sweet_perf.c */
+ extern "C" int sweet_dump_write(uint32_t type, uint32_t tag, const void *data, uint64_t len);
+ extern "C" int sweet_fb_screenshot(uint32_t tag);
+ uint64_t sweet_fb_stat_swaps, sweet_fb_stat_presents, sweet_fb_stat_present_abs;
+@@ -138,6 +139,7 @@ public:
+ 	uint32_t      fSwapID;
+ 	bool          fConsolePaused;
+ 	uint8_t       fPending[SWEET_FB_SWAP_REC_SIZE];     /* latest swap, not yet shown */
++	uint64_t      fPendingFrame;                        /* its frame mark (sweet_gpu_frame_wanted at the swap) */
+ 	uint8_t       fShown[SWEET_FB_SWAP_REC_SIZE];       /* the swap on the panel (screenshots) */
+ 	bool          fShownValid;
+ 	bool          fDirty;
+@@ -766,6 +768,7 @@ extern "C" uint64_t sweet_fb_stat_gap[4];
+ uint64_t sweet_fb_stat_gap[4];
+ extern "C" uint64_t sweet_fb_bench_gap[7];
+ uint64_t sweet_fb_bench_gap[7];
++static uint64_t sweet_fb_stat_replaced;       /* presents whose swap was replaced by a newer one while they waited for the frame mark */
+ static uint64_t sweet_fb_last_swap;
+ static uint64_t sweet_fb_swap_count;
+ 
+@@ -785,6 +788,7 @@ AppleCLCD::swap(const uint8_t *rec)
+ {
+ 	IOLockLock(fLock);
+ 	memcpy(fPending, rec, SWEET_FB_SWAP_REC_SIZE);
++	fPendingFrame = sweet_gpu_frame_wanted();       /* 0219: what the GL library flushed up to here */
+ 	fDirty = true;
+ 	sweet_fb_stat_swaps++;
+ 	sweet_trace_event(2, get32(rec, 0x50), get32(rec, 0x54));
+@@ -801,7 +805,7 @@ AppleCLCD::swap(const uint8_t *rec)
+ 	IOLockWakeup(fLock, &fDirty, true);
+ 	IOLockUnlock(fLock);
+ 	if ((++sweet_fb_swap_count % 1000) == 0) {
+-		IOLog("SWEET FB: %llu swaps\n", sweet_fb_swap_count);
++		IOLog("SWEET FB: %llu swaps, %llu not shown (a newer one came while their frame was being submitted)\n", sweet_fb_swap_count, sweet_fb_stat_replaced);
+ 	}
+ }
+ 
+@@ -836,10 +840,32 @@ void
+ AppleCLCD::presentPending(void)
+ {
+ 	uint8_t rec[SWEET_FB_SWAP_REC_SIZE];
+-	IOLockLock(fLock);
+-	memcpy(rec, fPending, sizeof(rec));
+-	fDirty = false;
+-	IOLockUnlock(fLock);
++	/*
++	 * 0219: the GL library no longer waits for its driver thread at the end of a
++	 * frame, so the frame's last submits may not be in the ring yet. The scale
++	 * quad must come after them: wait for the frame's "submitted" mark (normally
++	 * there already, or a few ms away; after 250 ms the frame is shown anyway).
++	 * A swap that came during the wait replaces this one: backboardd now draws
++	 * into the surface of the swap before it, the one we were about to read.
++	 */
++	for (int tries = 0;; tries++) {
++		IOLockLock(fLock);
++		memcpy(rec, fPending, sizeof(rec));
++		uint64_t frame = fPendingFrame;
++		fDirty = false;
++		IOLockUnlock(fLock);
++		if (frame == 0 || tries == 3) {
++			break;
++		}
++		(void)sweet_gpu_frame_wait(frame, 250);
++		IOLockLock(fLock);
++		bool newer = fDirty;
++		IOLockUnlock(fLock);
++		if (!newer) {
++			break;
++		}
++		sweet_fb_stat_replaced++;
++	}
+ 	uint64_t t0 = mach_absolute_time();
+ 	sweet_trace_event(3, get32(rec, 0x50), 0);
+ 	present(rec);
+@@ -1223,6 +1249,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+ 			break;
+ 		}
+ 		memcpy(rec, args->structureInput, sizeof(rec));
++		sweet_perf_bind_fast();         /* 0219: the display thread stays on CPU 3 */
+ 		fFB->swap(rec);
+ 		break;
+ 	}
+diff --git a/iokit/Kernel/arm/SweetGPU.cpp b/iokit/Kernel/arm/SweetGPU.cpp
+index 7d11a9c..793b84b 100644
+--- a/iokit/Kernel/arm/SweetGPU.cpp
++++ b/iokit/Kernel/arm/SweetGPU.cpp
+@@ -46,7 +46,6 @@
+ #include "../../../bsd/dev/sweet_gpu.h"
+ 
+ extern "C" void proc_selfname(char *buf, int size);
+-extern "C" void sweet_perf_bind_fast(void);
+ 
+ #define SWEET_GPU_MAX_MAPS      128
+ #define SWEET_GPU_MAX_MAP_BYTES (64ull << 20)
+@@ -241,6 +240,7 @@ SweetGPUUserClient::free()
+ IOReturn
+ SweetGPUUserClient::clientClose(void)
+ {
++	sweet_gpu_frame_reset();        /* its frame numbers end with it */
+ 	IOLockLock(fLock);
+ 	for (unsigned i = 0; i < SWEET_GPU_MAX_MAPS; i++) {
+ 		unmapSlot(i);
+@@ -546,6 +546,13 @@ IOReturn
+ SweetGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
+     __unused IOExternalMethodDispatch *dispatch, __unused OSObject *target, __unused void *reference)
+ {
++	if (selector == 17) {           /* 0219 frame mark: {number, 0 = flushed by the GL thread | 1 = submitted} */
++		if (args->scalarInputCount != 2) {
++			return kIOReturnBadArgument;
++		}
++		sweet_gpu_frame_mark(args->scalarInput[0], args->scalarInput[1] != 0);
++		return kIOReturnSuccess;
++	}
+ 	if (selector == 14) {           /* wait: without the client lock (other threads submit) */
+ 		if (args->scalarInputCount != 2) {
+ 			return kIOReturnBadArgument;
+@@ -556,9 +563,6 @@ SweetGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+ 	if (!sweet_gpu_ready()) {
+ 		return kIOReturnNotReady;
+ 	}
+-	if (selector == 13) {           /* submit: its thread onto the perf cluster (0200), before the lock */
+-		sweet_perf_bind_fast();
+-	}
+ 	IOReturn ret = kIOReturnBadArgument;
+ 	IOLockLock(fLock);
+ 	switch (selector) {
+diff --git a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
+index 23641bc..b828a43 100644
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -408,6 +408,12 @@ SweetHIDButtons::key(UInt32 usage, bool down)
+ 	if (event) {
+ 		IOLog("SWEET HID: key 0x%x %s (%u clients)\n", (unsigned)usage, down ? "down" : "up",
+ 		    _clients ? _clients->getCount() : 0);
++		/*
++		 * 0219: a button starts animations as a touch does (Home: an app closes,
++		 * Control Center goes away). Without this the boost came with the
++		 * governor's next frame-rate reading, when most of them were over.
++		 */
++		sweet_thermal_touch();
+ 		dispatchEvent(event);
+ 		event->release();
+ 	}
+diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
+index fe3bd06..86e28dc 100644
+--- a/osfmk/kern/sched_prim.c
++++ b/osfmk/kern/sched_prim.c
+@@ -5051,6 +5051,93 @@ choose_processor(
+ 		processor = processor->processor_primary;
+ 	}
+ 
++#if defined(SWEET)
++	/*
++	 * 0219: the two clusters are one processor set here, and the choice below takes
++	 * any idle CPU, the last one first. So SpringBoard's main thread ran two thirds
++	 * of its time on the power cores (1228 MHz, 512K L2) while a performance core
++	 * was idle (g60 base1 trace), and it is the thread that limits an interactive
++	 * drag (24 ms of CPU per touch update in Control Center at those clocks).
++	 *
++	 * CPU 3 has backboardd's display thread bound to it (sweet_perf_bind_fast).
++	 * CPU 2 is kept for the main thread of a foreground app. By base priority
++	 * (sched_pri decays while a thread works), idle CPUs in this order:
++	 *   app main threads (main thread tag, 46..79)   2, also when a lower class runs there; 3; 0/1
++	 *   other user-interactive threads (46..79)      3; 0/1; 2
++	 *   user-initiated (37..45: the GL driver)       2; 3; 0/1
++	 *   the rest, kernel threads too                 0/1; kernel threads then 3
++	 * Threads an app main thread cannot preempt (same priority or above) keep off
++	 * CPU 2 while another CPU is idle: one that got there first (the presenter, the
++	 * USB poll) sent the main thread to a power core for its whole 15 ms (k1 trace).
++	 * Whatever finds nothing falls through to the stock choice. sweetsched=0: off.
++	 */
++	extern int sweet_sched_steer;
++	if (sweet_sched_steer && thread->sched_pri < BASEPRI_RTQUEUES && pset->online_processor_count == 4) {
++		const cpumap_t idle = pset->cpu_state_map[PROCESSOR_IDLE] & pset->recommended_bitmask;
++		const int hint = processor != PROCESSOR_NULL ? processor->cpu_id : -1;
++		const bool ui = thread->base_pri >= BASEPRI_BACKGROUND && thread->base_pri < MINPRI_KERNEL;
++		cpumap_t tier[3] = {0, 0, 0};
++		if (ui && (thread->thread_tag & THREAD_TAG_MAINTHREAD)) {
++			tier[0] = 0x4;
++			tier[1] = 0x8;
++			tier[2] = 0x3;
++			processor_t p2 = processor_array[2];
++			if (!(idle & 0x4) && p2 != PROCESSOR_NULL && p2->processor_set == pset && p2->is_recommended &&
++			    p2->state == PROCESSOR_RUNNING && p2->current_pri < BASEPRI_BACKGROUND &&
++			    p2->current_pri < thread->sched_pri) {
++				return p2;
++			}
++		} else if (ui) {
++			tier[0] = 0x8;
++			tier[1] = 0x3;
++			tier[2] = 0x4;
++		} else if (thread->base_pri >= BASEPRI_USER_INITIATED && thread->base_pri < MINPRI_KERNEL) {
++			tier[0] = 0x4;
++			tier[1] = 0x8;
++			tier[2] = 0x3;
++		} else {
++			tier[0] = 0x3;
++			tier[1] = thread->base_pri >= MINPRI_KERNEL ? 0x8 : 0;
++		}
++		for (int i = 0; i < 3; i++) {
++			cpumap_t pick = idle & tier[i];
++			if (pick == 0) {
++				continue;
++			}
++			if (hint >= 0 && (pick & (1ull << hint))) {
++				return processor;
++			}
++			processor_t p = processor_array[lsb_first(pick)];
++			if (p != PROCESSOR_NULL && p->processor_set == pset && p->state == PROCESSOR_IDLE) {
++				return p;
++			}
++		}
++		/*
++		 * A kernel thread that found CPU 0, 1 and 3 busy: not the idle CPU 2 (k4
++		 * trace: the presenter polls its quad every 0.1 ms and the USB and
++		 * Bluetooth threads wake 2000 times a second; whichever sat on CPU 2 when
++		 * the main thread woke sent it to a power core). It runs where the lowest
++		 * priority is running now, a power core if possible, and preempts that.
++		 */
++		if (thread->base_pri >= MINPRI_KERNEL) {
++			processor_t low = PROCESSOR_NULL;
++			for (int cpu = 0; cpu <= 3; cpu++) {
++				processor_t p = processor_array[cpu];
++				if (cpu == 2 || p == PROCESSOR_NULL || p->processor_set != pset || !p->is_recommended ||
++				    p->state != PROCESSOR_RUNNING || p->current_pri >= thread->sched_pri) {
++					continue;
++				}
++				if (low == PROCESSOR_NULL || p->current_pri < low->current_pri) {
++					low = p;
++				}
++			}
++			if (low != PROCESSOR_NULL) {
++				return low;
++			}
++		}
++	}
++#endif
++
+ 	/*
+ 	 * Only consult platform layer if pset is active, which
+ 	 * it may not be in some cases when a multi-set system

@@ -23,6 +23,9 @@
 #include "pipe/p_context.h"
 #include "frontend/api.h"
 #include "state_tracker/st_context.h"
+#include "state_tracker/st_cb_flush.h"
+#include "util/u_threaded_context.h"
+#include "main/context.h"
 #include "util/driconf.h"
 #include "util/xmlconfig.h"
 #include "freedreno/drm/freedreno_drm_public.h"
@@ -173,6 +176,43 @@ sweetgl_destroy(struct sweetgl_ctx *c)
 	}
 	st_destroy_context(c->st);
 	free(c);
+}
+
+/*
+ * freedreno parks a batch's submit in user space to merge it with the next ones
+ * (mesa.patch: up to 6 commands, also for the display's surfaces). Waiting for a
+ * fence sends them, which is what glFinish did at the end of a frame; a flush
+ * alone does not. So the frame's flush is followed by this on the driver thread,
+ * before the caller hears "submitted": the kernel's presenter would otherwise
+ * show the surface without the frame's last draws (seen as flicker).
+ */
+bool fd_context_flush_deferred(struct pipe_context *pctx);
+_Atomic unsigned long sweetgl_async_parked;     /* frames that had parked submits at their end */
+
+static void
+flush_parked(void *data)
+{
+	if (fd_context_flush_deferred(data)) {
+		sweetgl_async_parked++;
+	}
+}
+
+bool
+sweetgl_flush_async(struct sweetgl_ctx *c, void (*fn)(void *), void *data)
+{
+	struct st_context *st = c->st;
+	struct pipe_context *pipe = st->pipe;
+	if (pipe->callback == NULL) {
+		return false;           /* not a threaded context (GALLIUM_THREAD=0) */
+	}
+	FLUSH_VERTICES(st->ctx, 0, 0);
+	/* queued for the driver thread, which flushes every batch of the context */
+	st_glFlush(st->ctx, PIPE_FLUSH_ASYNC);
+	pipe->callback(pipe, flush_parked, threaded_context(pipe)->pipe, false);
+	pipe->callback(pipe, fn, data, false);
+	/* the callbacks are in a new queue entry: this hands it over (nothing left to flush by then) */
+	pipe->flush(pipe, NULL, PIPE_FLUSH_ASYNC);
+	return true;
 }
 
 static double

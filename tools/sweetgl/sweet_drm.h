@@ -13,6 +13,10 @@ void *sweet_drm_bo_map(int fd, uint64_t offset);
 /* A GEM handle for an IOSurface's memory: 0 or -errno. */
 int sweet_drm_import_iosurface(uint32_t surface_id, uint64_t map, uint32_t *handle, uint64_t *size);
 
+/* Frame marks for the kernel's presenter (xnu 0219): whether the kernel has them; frame number flushed / submitted. */
+int sweet_drm_frame_marks(void);
+void sweet_drm_frame_mark(uint64_t number, int submitted);
+
 /* printf-style line to the kernel log (writes to /dev/null are teed there). */
 void sweet_drm_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 

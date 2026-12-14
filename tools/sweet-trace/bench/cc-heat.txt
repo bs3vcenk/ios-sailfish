@@ -1,0 +1,50 @@
+# sustained animation: 6 blocks of 10 Control Center pulls back to back (about 25 s each), one stat line per block
+wait 150000
+key 3 100
+wait 2000
+key 3 100
+wait 5000
+stat settle
+repeat 10
+swipe 375 1333 375 600 300
+wait 1000
+key 3 100
+wait 1100
+end
+stat block1
+repeat 10
+swipe 375 1333 375 600 300
+wait 1000
+key 3 100
+wait 1100
+end
+stat block2
+repeat 10
+swipe 375 1333 375 600 300
+wait 1000
+key 3 100
+wait 1100
+end
+stat block3
+repeat 10
+swipe 375 1333 375 600 300
+wait 1000
+key 3 100
+wait 1100
+end
+stat block4
+repeat 10
+swipe 375 1333 375 600 300
+wait 1000
+key 3 100
+wait 1100
+end
+stat block5
+repeat 10
+swipe 375 1333 375 600 300
+wait 1000
+key 3 100
+wait 1100
+end
+stat block6
+fastboot

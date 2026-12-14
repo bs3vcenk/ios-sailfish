@@ -24,6 +24,12 @@ SWEETGL_API bool sweetgl_selftest(void);
 
 /* internal (eagl.c) */
 struct pipe_screen *sweetgl_screen(void);
+/*
+ * Flush the current context c without waiting for Mesa's driver thread: fn(data) is called on that thread once
+ * everything drawn so far has been submitted to the kernel. false: no driver thread (nothing done).
+ */
+bool sweetgl_flush_async(struct sweetgl_ctx *c, void (*fn)(void *), void *data);
+extern _Atomic unsigned long sweetgl_async_parked;
 struct pipe_frontend_screen;
 void sweetgl_image_hooks(struct pipe_frontend_screen *fscreen);
 void sweetgl_eagl_install(void);

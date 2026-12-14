@@ -1,5 +1,5 @@
 diff --git a/src/freedreno/drm/freedreno_bo.c b/src/freedreno/drm/freedreno_bo.c
-index 6eda8101e46..ab48aa06bd5 100644
+index 6eda8101e46..13f7e0b3322 100644
 --- a/src/freedreno/drm/freedreno_bo.c
 +++ b/src/freedreno/drm/freedreno_bo.c
 @@ -12,6 +12,13 @@
@@ -16,11 +16,96 @@ index 6eda8101e46..ab48aa06bd5 100644
  simple_mtx_t table_lock = SIMPLE_MTX_INITIALIZER;
  simple_mtx_t fence_lock = SIMPLE_MTX_INITIALIZER;
  
+@@ -764,7 +771,7 @@ cleanup_fences(struct fd_bo *bo)
+    for (int i = 0; i < bo->nr_fences; i++) {
+       struct fd_fence *f = bo->fences[i];
+ 
+-      if (fd_fence_before(f->pipe->control->fence, f->ufence))
++      if (fd_fence_before(fd_pipe_control_fence(f->pipe), f->ufence))
+          continue;
+ 
+       bo->nr_fences--;
+diff --git a/src/freedreno/drm/freedreno_drmif.h b/src/freedreno/drm/freedreno_drmif.h
+index ecb84aa57f8..d975ae894a1 100644
+--- a/src/freedreno/drm/freedreno_drmif.h
++++ b/src/freedreno/drm/freedreno_drmif.h
+@@ -113,6 +113,7 @@ struct fd_fence *fd_fence_ref_locked(struct fd_fence *f);
+ void fd_fence_del(struct fd_fence *f);
+ void fd_fence_del_locked(struct fd_fence *f);
+ void fd_fence_flush(struct fd_fence *f);
++bool fd_pipe_flush_deferred(struct fd_pipe *pipe);
+ int fd_fence_wait(struct fd_fence *f);
+ 
+ /*
+diff --git a/src/freedreno/drm/freedreno_pipe.c b/src/freedreno/drm/freedreno_pipe.c
+index 53b72283d97..9008205a77f 100644
+--- a/src/freedreno/drm/freedreno_pipe.c
++++ b/src/freedreno/drm/freedreno_pipe.c
+@@ -175,7 +175,7 @@ int
+ fd_pipe_wait_timeout(struct fd_pipe *pipe, const struct fd_fence *fence,
+                      uint64_t timeout)
+ {
+-   if (!fd_fence_after(fence->ufence, pipe->control->fence))
++   if (!fd_fence_after(fence->ufence, fd_pipe_control_fence(pipe)))
+       return 0;
+ 
+    if (!timeout)
+@@ -286,6 +286,16 @@ fd_fence_flush(struct fd_fence *f)
+    util_queue_fence_wait(&f->ready);
+ }
+ 
++bool
++fd_pipe_flush_deferred(struct fd_pipe *pipe)
++{
++   uint32_t fence = pipe->last_enqueue_fence;
++   if (!fd_fence_before(pipe->last_submit_fence, fence))
++      return false;
++   fd_pipe_flush(pipe, fence);
++   return true;
++}
++
+ int
+ fd_fence_wait(struct fd_fence *f)
+ {
+diff --git a/src/freedreno/drm/freedreno_priv.h b/src/freedreno/drm/freedreno_priv.h
+index 3a243b6cd84..fcc835d8be2 100644
+--- a/src/freedreno/drm/freedreno_priv.h
++++ b/src/freedreno/drm/freedreno_priv.h
+@@ -316,6 +316,13 @@ struct fd_pipe_funcs {
+ struct fd_pipe_control {
+    uint32_t fence;
+ };
++#ifdef __APPLE__
++#include <libkern/OSCacheControl.h>
++#endif
++
++static inline uint32_t
++fd_pipe_control_fence(struct fd_pipe *pipe);
++
+ #define control_ptr(pipe, member) \
+    (pipe)->control_mem, offsetof(struct fd_pipe_control, member), 0, 0
+ 
+@@ -369,6 +376,15 @@ struct fd_pipe {
+    const struct fd_pipe_funcs *funcs;
+ };
+ 
++static inline uint32_t
++fd_pipe_control_fence(struct fd_pipe *pipe)
++{
++#ifdef __APPLE__
++   sys_dcache_flush((void *)(uintptr_t)&pipe->control->fence, sizeof(pipe->control->fence));
++#endif
++   return pipe->control->fence;
++}
++
+ uint32_t fd_pipe_emit_fence(struct fd_pipe *pipe, struct fd_ringbuffer *ring);
+ 
+ static inline void
 diff --git a/src/freedreno/drm/freedreno_ringbuffer_sp.c b/src/freedreno/drm/freedreno_ringbuffer_sp.c
-index 7f50fccba80..c35c8bb8b8c 100644
+index 7f50fccba80..ac278061c40 100644
 --- a/src/freedreno/drm/freedreno_ringbuffer_sp.c
 +++ b/src/freedreno/drm/freedreno_ringbuffer_sp.c
-@@ -311,8 +311,14 @@ should_defer(struct fd_submit *submit)
+@@ -311,8 +311,19 @@ should_defer(struct fd_submit *submit)
     struct fd_submit_sp *fd_submit = to_fd_submit_sp(submit);
  
     /* if too many bo's, it may not be worth the CPU cost of submit merging: */
@@ -29,13 +114,18 @@ index 7f50fccba80..c35c8bb8b8c 100644
        return false;
 +#else
 +   (void)fd_submit;
-+   if (submit->pipe->dev->deferred_cmds > 6)
++   static int merge;
++   if (!merge) {
++      const char *e = getenv("SWEET_MERGE");
++      merge = e && atoi(e) > 0 ? atoi(e) : 6;
++   }
++   if (submit->pipe->dev->deferred_cmds > merge)
 +      return false;
 +#endif
  
     /* On the kernel side, with 32K ringbuffer, we have an upper limit of 2k
      * cmds before we exceed the size of the ringbuffer, which results in
-@@ -369,6 +375,10 @@ fd_submit_sp_flush(struct fd_submit *submit, int in_fence_fd, bool use_fence_fd)
+@@ -369,6 +380,10 @@ fd_submit_sp_flush(struct fd_submit *submit, int in_fence_fd, bool use_fence_fd)
     if (pipe->no_implicit_sync)
        has_shared = false;
  
@@ -59,6 +149,65 @@ index e8f01b880bc..a6c37f90bf0 100644
    subdir('drm')
  endif
  
+diff --git a/src/gallium/drivers/freedreno/a5xx/fd5_context.c b/src/gallium/drivers/freedreno/a5xx/fd5_context.c
+index 3fda7cb5320..d1f3e5126ac 100644
+--- a/src/gallium/drivers/freedreno/a5xx/fd5_context.c
++++ b/src/gallium/drivers/freedreno/a5xx/fd5_context.c
+@@ -96,5 +96,5 @@ fd5_context_create(struct pipe_screen *pscreen, void *priv,
+    fd5_ctx->border_color_uploader =
+       u_upload_create(pctx, 4096, 0, PIPE_USAGE_STREAM, 0);
+ 
+-   return pctx;
++   return fd_context_init_tc(pctx, flags);
+ }
+diff --git a/src/gallium/drivers/freedreno/freedreno_context.c b/src/gallium/drivers/freedreno/freedreno_context.c
+index e642299ba9c..29e23b24b2e 100644
+--- a/src/gallium/drivers/freedreno/freedreno_context.c
++++ b/src/gallium/drivers/freedreno/freedreno_context.c
+@@ -54,6 +54,14 @@ fd_context_flush(struct pipe_context *pctx, struct pipe_fence_handle **fencep,
+     * one created earlier
+     */
+    if ((flags & TC_FLUSH_ASYNC) && fencep) {
++      if (batch->fence && batch->fence->batch == batch) {
++         struct pipe_fence_handle *old = batch->fence;
++
++         fd_pipe_fence_set_batch(old, NULL);
++         if (old == ctx->last_fence)
++            fd_pipe_fence_ref(&ctx->last_fence, NULL);
++         fd_pipe_fence_ref(&old->last_fence, *fencep);
++      }
+       fd_pipe_fence_set_batch(*fencep, batch);
+       fd_pipe_fence_ref(&batch->fence, *fencep);
+ 
+@@ -134,6 +142,14 @@ out:
+       assert(pctx->get_device_reset_status(pctx) == PIPE_NO_RESET);
+ }
+ 
++bool fd_context_flush_deferred(struct pipe_context *pctx);
++
++bool
++fd_context_flush_deferred(struct pipe_context *pctx)
++{
++   return fd_pipe_flush_deferred(fd_context(pctx)->pipe);
++}
++
+ static void
+ fd_texture_barrier(struct pipe_context *pctx, unsigned flags) in_dt
+ {
+diff --git a/src/gallium/drivers/freedreno/freedreno_gmem.c b/src/gallium/drivers/freedreno/freedreno_gmem.c
+index accf3665ad6..c62f4ca1e4b 100644
+--- a/src/gallium/drivers/freedreno/freedreno_gmem.c
++++ b/src/gallium/drivers/freedreno/freedreno_gmem.c
+@@ -848,7 +848,8 @@ fd_gmem_render_tiles(struct fd_batch *batch)
+ 
+    flush_ring(batch);
+ 
+-   u_trace_flush(&batch->trace, NULL, U_TRACE_FRAME_UNKNOWN, false);
++   if (u_trace_should_process(&ctx->trace_context))
++      u_trace_flush(&batch->trace, NULL, U_TRACE_FRAME_UNKNOWN, false);
+ }
+ 
+ /* Determine a worst-case estimate (ie. assuming we don't eliminate an
 diff --git a/src/gallium/drivers/freedreno/freedreno_resource.c b/src/gallium/drivers/freedreno/freedreno_resource.c
 index 29134ba1337..0c3fdbb5124 100644
 --- a/src/gallium/drivers/freedreno/freedreno_resource.c
@@ -76,3 +225,45 @@ index 29134ba1337..0c3fdbb5124 100644
     if (rsc->layout.pitch0 < (prsc->width0 * rsc->layout.cpp) ||
         fd_resource_pitch(rsc, 0) != rsc->layout.pitch0)
        return false;
+diff --git a/src/gallium/drivers/freedreno/freedreno_screen.c b/src/gallium/drivers/freedreno/freedreno_screen.c
+index 9eb7bd8ea33..14a2dcaa65d 100644
+--- a/src/gallium/drivers/freedreno/freedreno_screen.c
++++ b/src/gallium/drivers/freedreno/freedreno_screen.c
+@@ -392,6 +392,10 @@ fd_init_screen_caps(struct fd_screen *screen)
+        */
+       caps->prefer_real_buffer_in_constbuf0 = true;
+    }
++#ifdef __APPLE__
++   if (is_a5xx(screen))
++      caps->prefer_real_buffer_in_constbuf0 = true;
++#endif
+    caps->npot_textures = true;
+    caps->mixed_framebuffer_sizes = true;
+    caps->anisotropic_filter = true;
+diff --git a/src/util/u_queue.c b/src/util/u_queue.c
+index 90a62a9e850..170fbeef846 100644
+--- a/src/util/u_queue.c
++++ b/src/util/u_queue.c
+@@ -26,6 +26,10 @@
+ 
+ #include "u_queue.h"
+ 
++#ifdef __APPLE__
++#include <pthread/qos.h>
++#endif
++
+ #include "c11/threads.h"
+ #include "perf/u_perfetto.h"
+ #include "util/u_cpu_detect.h"
+@@ -268,6 +272,11 @@ util_queue_thread_func(void *input)
+       u_thread_setname(name);
+    }
+ 
++#ifdef __APPLE__
++   if (strstr(queue->name, "gdrv"))
++      pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
++#endif
++
+    while (1) {
+       struct util_queue_job job;
+ 
