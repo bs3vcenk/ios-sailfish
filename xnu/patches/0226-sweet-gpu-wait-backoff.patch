@@ -1,0 +1,46 @@
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+index 54ae446..be8f9a9 100644
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -1734,6 +1734,20 @@ sweet_gpu_busy_report(char *line, int size)
+ 	return n < size ? n : size - 1;
+ }
+ 
++/*
++ * 0226: how long a wait for the GPU sleeps between two looks at its fence: `least` microseconds at first, then a
++ * sixteenth of the time waited so far, 1 ms at most. Each look is a timer and a wakeup of the waiting thread (the
++ * CPUs register no idle latency, so delay() blocks). At a fixed 0.1 ms the present's wait for its quad behind a
++ * client's 30 ms frame was a thread running all the time: with Maps on screen kernel_task took 30 to 54 % of a CPU,
++ * its share the presents' waiting time. A wait now ends at most 1/16 late, and 1 ms.
++ */
++static int
++poll_us(uint64_t waited_us, int least)
++{
++	uint64_t us = waited_us / 16;
++	return us < (uint64_t)least ? least : us > 1000 ? 1000 : (int)us;
++}
++
+ static uint32_t rb_free(void);
+ static void gpu_hung(const char *why);
+ 
+@@ -1826,9 +1840,10 @@ sweet_gpu_quad(const struct sweet_gpu_quad *q)
+ 	uint64_t deadline, spin_until;
+ 	clock_interval_to_deadline(500, NSEC_PER_MSEC, &deadline);
+ 	clock_interval_to_deadline(500, NSEC_PER_USEC, &spin_until);
++	uint64_t quad_t0 = mach_absolute_time();
+ 	while (read && !(done = (int32_t)(*fv - seq) >= 0) && mach_absolute_time() < deadline) {
+ 		if (mach_absolute_time() > spin_until) {
+-			delay(100);
++			delay(poll_us(usecs(mach_absolute_time() - quad_t0), 100));
+ 		}
+ 		flush_dcache64((addr64_t)g_scratch + 64, 4, TRUE);
+ 	}
+@@ -2547,7 +2562,7 @@ sweet_gpu_wait(uint32_t seqno, uint32_t timeout_ms)
+ 			return ETIMEDOUT;
+ 		}
+ 		if (now > spin_until) {
+-			delay(200);     /* past 2 ms, poll every ~0.2 ms without holding a CPU */
++			delay(poll_us(usecs(now - t0), 200));   /* past 2 ms, poll without holding a CPU */
+ 		}
+ 	}
+ }

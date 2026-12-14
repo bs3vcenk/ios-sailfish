@@ -1,0 +1,245 @@
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+index 1f8bbf2..54ae446 100644
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -82,6 +82,8 @@
+ #include <kern/thread.h>
+ #include <kern/sched_prim.h>
+ #include <kern/locks.h>
++#include <kern/timer_call.h>
++#include <libkern/OSAtomic.h>
+ #include <pexpert/pexpert.h>
+ #include <pexpert/device_tree.h>
+ #include <arm/caches_internal.h>
+@@ -1579,6 +1581,159 @@ sweet_gpu_ready(void)
+ 	return ready;
+ }
+ 
++
++/*
++ * 0225: GPU busy time, by submitter, for the SWEET PERF lines. Nothing interrupts when a submit retires, so a
++ * 0.5 ms timer runs while work is outstanding (started by a submit or a quad, stopped when it finds the GPU idle)
++ * and gives each interval to whatever ran at its start: slot 0 the kernel's own quads (the present), the others
++ * the processes that submit, by pid. The ring is first in, first out: a quad runs once the fence has reached the
++ * last submit queued ahead of it.
++ */
++#define BUSY_SLOTS 8
++#define BUSY_PERIOD_US 500
++static struct {
++	int pid;
++	char name[20];
++	uint64_t abs;           /* busy time, mach absolute */
++	uint32_t submits;
++} g_busy[BUSY_SLOTS] = {{.pid = -1, .name = "kernel"}};
++static timer_call_data_t g_busy_timer;
++static bool g_busy_setup;
++static volatile uint32_t g_busy_armed;
++static int g_busy_slot = -1;            /* what ran at g_busy_last; the timer's */
++static uint64_t g_busy_last;
++static volatile uint32_t g_quad_pending, g_quad_after;
++static uint8_t g_subm_slot[64];
++static uint32_t g_submit_seq_now(void);
++static uint32_t fence_now(void);
++static int busy_slot_of(uint32_t seq);
++
++static int
++busy_running(uint32_t f, uint32_t sub)
++{
++	if (g_quad_pending && (int32_t)(f - g_quad_after) >= 0) {
++		return 0;
++	}
++	return f != sub ? busy_slot_of(f + 1) : -1;
++}
++
++static void
++busy_tick(__unused timer_call_param_t p0, __unused timer_call_param_t p1)
++{
++	uint64_t now = mach_absolute_time();
++	uint32_t sub = g_submit_seq_now(), f = fence_now();
++	if (g_busy_slot >= 0) {
++		g_busy[g_busy_slot].abs += now - g_busy_last;
++	}
++	g_busy_slot = busy_running(f, sub);
++	g_busy_last = now;
++	if (g_busy_slot < 0) {
++		g_busy_armed = 0;
++		/* a submit that came in between the read above and here */
++		if ((g_submit_seq_now() == sub && !g_quad_pending) || !OSCompareAndSwap(0, 1, &g_busy_armed)) {
++			return;
++		}
++		g_busy_slot = busy_running(fence_now(), g_submit_seq_now());
++		if (g_busy_slot < 0) {
++			g_busy_armed = 0;
++			return;
++		}
++	}
++	uint64_t period;
++	nanoseconds_to_absolutetime(BUSY_PERIOD_US * NSEC_PER_USEC, &period);
++	timer_call_enter(&g_busy_timer, now + period, TIMER_CALL_SYS_CRITICAL);
++}
++
++/* VM lock held: work was just queued. */
++static void
++busy_start(void)
++{
++	if (!g_busy_setup) {
++		timer_call_setup(&g_busy_timer, busy_tick, NULL);
++		g_busy_setup = true;
++	}
++	if (OSCompareAndSwap(0, 1, &g_busy_armed)) {
++		uint64_t now = mach_absolute_time(), period;
++		g_busy_slot = busy_running(fence_now(), g_submit_seq_now());
++		g_busy_last = now;
++		nanoseconds_to_absolutetime(BUSY_PERIOD_US * NSEC_PER_USEC, &period);
++		timer_call_enter(&g_busy_timer, now + period, TIMER_CALL_SYS_CRITICAL);
++	}
++}
++
++/* VM lock held: the slot of the submitting process (the last slot takes whoever comes after the table is full). */
++static uint8_t
++busy_slot_self(void)
++{
++	int pid = proc_selfpid(), s;
++	for (s = 1; s < BUSY_SLOTS - 1 && g_busy[s].pid != 0; s++) {
++		if (g_busy[s].pid == pid) {
++			break;
++		}
++	}
++	if (g_busy[s].pid != pid) {
++		if (s == BUSY_SLOTS - 1) {
++			/* full: the slot idle longest in the last report goes to the newcomer */
++			for (int k = 1; k < BUSY_SLOTS - 1; k++) {
++				if (g_busy[k].submits == 0) {
++					s = k;
++					break;
++				}
++			}
++		}
++		g_busy[s].pid = pid;
++		g_busy[s].abs = 0;
++		if (s == BUSY_SLOTS - 1) {
++			strlcpy(g_busy[s].name, "others", sizeof(g_busy[s].name));
++		} else {
++			proc_selfname(g_busy[s].name, sizeof(g_busy[s].name));
++		}
++	}
++	g_busy[s].submits++;
++	return (uint8_t)s;
++}
++
++/*
++ * One report: "gpu busy 87% | Maps 55% (31 submits/s) backboardd 25% (33/s) kernel 7%" of the time since the
++ * last call. Returns the length written.
++ */
++int sweet_gpu_busy_report(char *line, int size);
++int
++sweet_gpu_busy_report(char *line, int size)
++{
++	static uint64_t last_abs[BUSY_SLOTS], last_when;
++	uint64_t now = mach_absolute_time(), interval = now - last_when, d[BUSY_SLOTS], total = 0;
++	uint32_t submits[BUSY_SLOTS];
++	char names[BUSY_SLOTS][20];
++	lck_mtx_lock(&sweet_gpu_vm_lock);
++	for (int s = 0; s < BUSY_SLOTS; s++) {
++		uint64_t a = g_busy[s].abs;
++		d[s] = a >= last_abs[s] ? a - last_abs[s] : a;
++		last_abs[s] = a;
++		total += d[s];
++		submits[s] = g_busy[s].submits;
++		g_busy[s].submits = 0;
++		strlcpy(names[s], g_busy[s].name, sizeof(names[s]));
++	}
++	lck_mtx_unlock(&sweet_gpu_vm_lock);
++	last_when = now;
++	if (interval == 0) {
++		return 0;
++	}
++	uint64_t secs10 = usecs(interval) / 100000;
++	int n = snprintf(line, size, "gpu busy %llu%% |", total * 100 / interval);
++	for (int s = 0; s < BUSY_SLOTS && n < size; s++) {
++		if (d[s] == 0 && submits[s] == 0) {
++			continue;
++		}
++		n += snprintf(line + n, size - n, " %s %llu.%llu%%", names[s], d[s] * 100 / interval, d[s] * 1000 / interval % 10);
++		if (s != 0 && n < size) {
++			n += snprintf(line + n, size - n, " (%llu/s)", secs10 ? (uint64_t)submits[s] * 10 / secs10 : 0);
++		}
++	}
++	return n < size ? n : size - 1;
++}
++
+ static uint32_t rb_free(void);
+ static void gpu_hung(const char *why);
+ 
+@@ -1656,7 +1811,10 @@ sweet_gpu_quad(const struct sweet_gpu_quad *q)
+ 	}
+ 	uint32_t seq = ++g_seq;
+ 	volatile uint32_t *fv = (volatile uint32_t *)(g_scratch_va + 64);
++	g_quad_after = g_submit_seq_now();
++	g_quad_pending = 1;
+ 	bool read = compute_run(g_gpu, &k_sample4, g_ksample4, bufs, sizes, (groups + 63) / 64, g_scratch + 64, seq, &x);
++	busy_start();
+ 	/*
+ 	 * Wait without the lock (user submits go on meanwhile): spin 0.5 ms
+ 	 * (delay() wakeups came ms late with the CPUs busy, 0140a), then poll
+@@ -1674,6 +1832,7 @@ sweet_gpu_quad(const struct sweet_gpu_quad *q)
+ 		}
+ 		flush_dcache64((addr64_t)g_scratch + 64, 4, TRUE);
+ 	}
++	g_quad_pending = 0;
+ 	lck_mtx_lock(&sweet_gpu_vm_lock);
+ 	df = vm_range(q->dst_va, dlen);
+ 	if (df >= 0) {
+@@ -1707,6 +1866,19 @@ static struct {
+ 		uint32_t dwords;
+ 	} ib[8];
+ } g_subm[SUBMITTERS];
++
++static uint32_t
++g_submit_seq_now(void)
++{
++	return g_submit_seq;
++}
++
++static int
++busy_slot_of(uint32_t seq)
++{
++	return g_subm[seq % SUBMITTERS].seq == seq ? g_subm_slot[seq % SUBMITTERS] : BUSY_SLOTS - 1;
++}
++
+ static uint32_t g_fence_seen;           /* fence value at g_fence_when */
+ static uint64_t g_fence_when;
+ /*
+@@ -2252,12 +2424,14 @@ sweet_gpu_submit(const struct sweet_gpu_ib *ib, uint32_t n, uint32_t *seqno)
+ 			g_subm[seq % SUBMITTERS].ib[i].dwords = ib[i].dwords;
+ 		}
+ 		proc_selfname(g_subm[seq % SUBMITTERS].name, sizeof(g_subm[0].name));
++		g_subm_slot[seq % SUBMITTERS] = busy_slot_self();
+ 		emit(pkt7(CP_EVENT_WRITE, 4)); emit(CACHE_FLUSH_TS);
+ 		emit((uint32_t)g_fence_pa); emit((uint32_t)(g_fence_pa >> 32)); emit(seq);
+ 		flush_dcache64((addr64_t)rb_pa, PAGE_SIZE, TRUE);
+ 		gw(g_gpu, R_CP_RB_WPTR, rb_n);
+ 		*seqno = seq;
+ 		sweet_trace_event(5, seq, n);
++		busy_start();
+ 	}
+ 	lck_mtx_unlock(&sweet_gpu_vm_lock);
+ 	return ret;
+diff --git a/bsd/dev/sweet_perf.c b/bsd/dev/sweet_perf.c
+index c53af2b..948ccbe 100644
+--- a/bsd/dev/sweet_perf.c
++++ b/bsd/dev/sweet_perf.c
+@@ -950,6 +950,13 @@ perf_thread(void *arg, wait_result_t result)
+ 		moves = sweet_touch_moves;
+ 		printf("SWEET PERF: panel kicks %llu (after done %llu, after 50 ms timeout %llu)\n",
+ 		    sweet_fbcon_stat_kicks, sweet_fbcon_stat_done, sweet_fbcon_stat_timeout);
++		{
++			extern int sweet_gpu_busy_report(char *line, int size);
++			char gline[240];
++			if (sweet_gpu_busy_report(gline, sizeof(gline)) > 0) {
++				printf("SWEET PERF: %s\n", gline);
++			}
++		}
+ 		perf_top(perf_ns(now - t));
+ 		swaps = sweet_fb_stat_swaps;
+ 		presents = sweet_fb_stat_presents;
