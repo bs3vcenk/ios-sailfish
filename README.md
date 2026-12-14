@@ -43,7 +43,7 @@ This project ports Apple's open-source XNU kernel (xnu-8796, the iOS 16 generati
 | Touch | Synaptics RMI4 over I²C (BLSP QUP), rails switched on through the RPM, interrupt-driven, delivered as HID digitizer events |
 | Wi-Fi | QCA6174 over PCIe: own driver for firmware download (BMI), copy engines, HTC/WMI/HTT, scan, WPA2-PSK (CCMP) with our own 4-way and group-key handshake, rejoin after the AP drops us, interrupt-driven data path. To iOS it is an Apple80211 interface (`en0`), so wifid, configd and the Settings page drive it as on an iPhone |
 | Buttons | Power, volume up, volume down = **Home** (PMIC/TLMM), as HID keys |
-| Battery | Fuel gauge readout and charging at 1.5 A (PMI8994) |
+| Battery | Fuel gauge readout and charging at 1.5 A (PMI8994; since xnu 0227 the input limit is the driver's whatever port the charger detects: before, on a computer's port it could stay at 100 mA and the phone lost charge while plugged in) |
 | Device identity | iPhone 8 (`iPhone10,1` / `D20AP`), Home-button UI |
 | Activation | mobileactivationd's own "Hactivation" path, chosen through device-tree security status. No Apple servers involved |
 

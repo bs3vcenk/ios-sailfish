@@ -1,0 +1,55 @@
+diff --git a/iokit/Kernel/arm/SweetBattery.cpp b/iokit/Kernel/arm/SweetBattery.cpp
+index f2d5283..5d85bad 100644
+--- a/iokit/Kernel/arm/SweetBattery.cpp
++++ b/iokit/Kernel/arm/SweetBattery.cpp
+@@ -46,6 +46,7 @@ private:
+ 	bool fWasExternal;
+ 	unsigned fChargeMA;
+ 	unsigned fAppliedMA;            /* limit last written, 0 = none yet */
++	unsigned fIclRetry;             /* polls until a charger found in a low-current mode is set up again */
+ 	void setupCharger(unsigned limitMA);
+ 	static bool secWrite(uint16_t address, uint8_t mask, uint8_t value);
+ 	void putNumber(const char *key, UInt32 value);
+@@ -221,8 +222,17 @@ SweetBattery::setupCharger(unsigned limitMA)
+ 			fcc = i;
+ 		}
+ 	}
++	/*
++	 * 0227: CMD_IL gets ICL_OVERRIDE (bit 2) with the high-current mode (bit 0), as Linux's
++	 * smbchg_set_high_usb_chg_current writes it. Without the override the charger follows its own
++	 * detection of the port, and on a computer's port it stays in the 100 mA mode whatever bit 0 says
++	 * (ICL_STS_2 0x22 where a working boot has 0x42): the phone then loses charge under any load with
++	 * "charging 1" in the log. Which it was depended on what the boot loader had left, and after the
++	 * input dropped out once (USBIN_UV, e.g. a port's current limit) it was always the 100 mA mode.
++	 * With the override the limit is IL_CFG, and AICL lowers it to what the port gives.
++	 */
+ 	bool ok = secWrite(0x13f2, 0x1f, icl) &&
+-	    secWrite(0x1340, 0x01, 0x01) &&
++	    secWrite(0x1340, 0x05, 0x05) &&
+ 	    secWrite(0x10f2, 0x1f, fcc);
+ 	uint8_t cmd = 0, il = 0, fc = 0, s1 = 0, s2 = 0;
+ 	(void)(reg(0x1340, &cmd) && reg(0x13f2, &il) && reg(0x10f2, &fc) &&
+@@ -268,6 +278,23 @@ SweetBattery::poll(void)
+ 	if (!external) {
+ 		fAppliedMA = 0;
+ 	}
++	/*
++	 * 0227: the input's mode is checked every poll (ICL_STS_2 bits 5:4, 0 = high current); a
++	 * charger that has left it (a new port detection after the input came back) is set up again,
++	 * at most every 30 s, and the log says so.
++	 */
++	uint8_t icl2 = 0;
++	if (external && fChargeMA != 0 && fAppliedMA == limit && reg(0x1309, &icl2) && (icl2 & 0x30u) != 0) {
++		if (fIclRetry == 0) {
++			IOLog("SWEET BATTERY: input in a low-current mode (ICL_STS_2 %02x): charger set up again\n", icl2);
++			setupCharger(limit);
++			fIclRetry = 6;
++		} else {
++			fIclRetry--;
++		}
++	} else {
++		fIclRetry = 0;
++	}
+ 	fWasExternal = external;
+ 	bool full = external && (chgr_rt & 0x82u);
+ 	bool charging = external && !full && !(chgr & 0x08u) && ((chgr >> 1) & 3u) != 0;

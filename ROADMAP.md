@@ -137,21 +137,18 @@ Done out of order, because it shortens every test: ~~USB networking and logs ove
       translator's root table of buffer addresses and fills the push-constant field that points at it, and keeps
       those buffers in the GPU submit so the kernel flushes them; and textures over two-plane '420f' surfaces
       (its thumbnails) are "not yet" in the frontend.
-  - **Frame rate.** Maps pans at about 17 frames/s where it was 12 to 14 (2026-12-14; a scripted pan with the
-    phone hot, `tools/sweetmtl/README.md` "Frame rate on the Pixel 1" has the numbers and how to measure). Done:
-    the draws' binding moved off Maps's main thread and cached between frames, the helper threads at the caller's
-    priority, less rebinding in the replay, xnu 0225 (the GPU's busy time by process in the kernel's log) and 0226
-    (waits for the GPU no longer wake a thread every 0.1 ms). The cache's effect on the pan and xnu 0226 are
-    **not measured yet**, and the test tools were not run on the last build (the phone's battery ran empty during
-    the session; one screenshot of Maps on that build is right). What limits it now:
+  - **Frame rate.** Maps pans at 32 frames/s with the phone cool and 21 to 29 hot, where it was 12 to 14 hot
+    (2026-12-14; a scripted pan, `tools/sweetmtl/README.md` "Frame rate on the Pixel 1" has the numbers and how to
+    measure). Done: the draws' binding moved off Maps's main thread and cached between frames, the helper threads at
+    the caller's priority, less rebinding in the replay, xnu 0225 (the GPU's busy time by process in the kernel's
+    log) and 0226 (waits for the GPU no longer wake a thread every 0.1 ms). What limits it now:
     - The GPU: 28 ms for a Maps frame at 400 MHz, nearly all of it fill (4 samples written to memory; tiles are
       slower here and hung the GPU). `SG_MAX_SAMPLES=1` in `/private/var/sweetmtl/env` renders without
       multisampling for 18 ms, with stair-stepped polygon edges; off by default.
-    - Heat: with Maps on screen the phone settles at thermal level 3 (CPUs 806/883 MHz, GPU 400 MHz), also when
-      nothing moves while the location dot is visible (Maps redraws 8 times a second for it and backboardd
-      composites the dot's animation).
-    - The replay on the queue's thread (8 to 12 ms a frame, which Maps's main thread waits for), and Maps's own
-      work on its main thread (about 40 ms a frame at these clocks).
+    - Heat: a minute of panning takes the phone to thermal level 1 to 2 (CPUs 806 to 1189 MHz, GPU 400 MHz). With
+      the location dot visible and nothing moving, Maps still redraws 8 times a second for it and backboardd
+      composites the dot's animation.
+    - The replay on the queue's thread (6 to 8 ms a frame, which Maps's main thread waits for).
   - ios-taimen's GX power-cycle fallback for a hang the soft reset cannot clear (0372) is not ported: it is written
     for the MSM8998's clock controller.
   - The kernel could blend a swap's layers itself, which would let CoreAnimation detach Maps's drawable again and

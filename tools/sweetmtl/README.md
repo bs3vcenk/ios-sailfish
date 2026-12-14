@@ -109,12 +109,14 @@ still reaches thermal level 3.
   of the wait so far, 1 ms at most, where it was 0.1 or 0.2 ms). The present's wait behind a client's 30 ms frame
   was a kernel thread waking 5000 to 10000 times a second: `kernel_task` took 30 to 54 % of a CPU with Maps on screen.
 
-**Measured after** (kernel 0225, everything above but the bind cache hitting and xnu 0226): the same pan at about
-17 frames/s (the kernel's count of Maps's submits; GPU 80 % busy). With the cache hitting, the binder's share fell as
-stated, but the pan and xnu 0226 were not measured: the phone's battery ran empty first (under this load it loses
-about 24 % an hour on a Mac's USB port, and the Mac had gone to sleep). The build before the cache hit passed the
-three test tools and drew Maps correctly; with the cache hitting, on xnu 0226, one screenshot shows Maps drawn
-correctly, and **the test tools were not run again**.
+**Measured after** (xnu 0226, the committed build; the same pan; the test tools pass as before and Maps draws
+correctly): 32 frames/s with the phone cool (thermal level 0, the touch boost on, GPU at 600 MHz and 90 to 94 % busy)
+and 21 to 29 frames/s once it is hot (levels 1 to 2 after a minute of panning, CPUs 806 to 1189 MHz, GPU 400 MHz,
+81 to 86 % busy). A frame's draws: 2 ms to record, 5 to 7 ms to bind (64 to 68 % from the cache), 6 to 8 ms to
+replay; the caller waits about 7 ms a frame for scheduling. Before the cache hit and on xnu 0225 the hot pan ran at
+about 17 frames/s. The GPU is the limit now, and the phone gets less hot than before under the same pan (level 1 to
+2 where it was 3 to 4). The first session's "24 % of battery an hour" under this load was a charger fault, not the
+load (xnu 0227).
 
 **Where the GPU's time goes** (`SG_EXPERIMENT=bits` in `/private/var/sweetmtl/env`, each of which makes the picture
 wrong: 1 no texture barriers, 2 every draw scissored to 8x8, 4 no resolves, 8 no draws; Maps idle, GPU at 400 MHz):
