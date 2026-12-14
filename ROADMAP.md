@@ -7,7 +7,7 @@ fork trees, and hakios). These are their claims; none has been reproduced here y
 Already working here, for reference: GPU (GLES on the Adreno 530, 56-58 fps), display, touch, buttons, battery
 and charging, brightness and display sleep, Wi-Fi (WPA2-PSK), Bluetooth pairing, haptics, thermal governor,
 TCC grants (Photos, Music, Podcasts and Health open; xnu 0204),
-Location Services with Wi-Fi positioning, USB Ethernet with the live kernel log and remote control
+Location Services with Wi-Fi positioning, Metal for Maps (xnu 0223, 0224, `tools/sweetmtl`), USB Ethernet with the live kernel log and remote control
 (xnu 0206 and 0208, `tools/phonectl.py`).
 
 ## Priority order
@@ -19,7 +19,7 @@ Cheapest and most useful first.
 3. **Bluetooth audio (A2DP)**: the codec stand-in
 4. ~~**Speaker**~~ done in xnu 0209; **microphones** open
 5. **Sensors** (rotation, compass, motion)
-6. **Metal** (Maps, Weather's effects, Photos)
+6. **Metal**: ~~Maps~~ draws (xnu 0223, 0224, `tools/sweetmtl`); Weather's effects, Photos and the rest open
 
 Then, as wanted: Weather data and App Store browsing (sapd), video and HEIC decode, flashlight,
 keychain storage, Wi-Fi improvements, camera, cellular.
@@ -103,15 +103,36 @@ Done out of order, because it shortens every test: ~~USB networking and logs ove
   orientation detector, `CLCompass7` heading in 0350, locationd's `motionCaps` bits).
 - ios-umi has ambient light only (SLPI over QRTR/SEE).
 
-### 6. Metal
+### 6. Metal (Maps draws; xnu 0223, 0224, `tools/sweetmtl`)
 
-- The earlier note "Metal not feasible" only ruled out Vulkan drivers (Turnip is a6xx+).
-- **Reference:** ios-taimen's SweetMetal (`tools/sweetmtl`) runs on an a5xx GPU (Adreno 540): it translates Metal
-  shaders with metal2vulkan and runs them on Mesa's Gallium driver, without a Vulkan driver. Maps draws its map,
-  searches and shows Look Around. Pieces it needed: `setDepthClipMode:`, multisample resolve, sRGB pipeline
-  variants, framebuffer fetch (`sampleRateShading` on the a540), and `CA_DISABLE_DETACHED=1` in sweetgl (otherwise
-  Maps' controls disappear).
-- Others: ios-umi (Turnip, Adreno 650), hakios (its own driver, "Arcturus").
+- **What there is (2026-12-14):** ios-taimen's SweetMetal (`tools/sweetmtl`) on the Adreno 530. It translates Metal
+  shaders with metal2vulkan and runs them on Mesa's Gallium freedreno driver, through the same SweetGPU user client
+  sweetgl uses; there is no Vulkan driver. Apps named in `/private/var/sweetmtl/clients` get the device; backboardd
+  and SpringBoard stay on GLES.
+- **Result:** Maps draws its map (labels, points of interest, the location dot), its controls and the search card,
+  and pans; no Metal refusal and no GPU hang in the runs so far. The test tools pass as on the Adreno 540
+  (`tools/sweetmtl/README.md` has the numbers).
+- **What it took here:**
+  - xnu 0223: boot-arg `sweetmtl=1` names the plug-in bundle on the `IOAcceleratorES` (ios-taimen 0329).
+  - xnu 0224: GPU hang recovery (ios-taimen 0332 and its follow-ups). A deliberate hang (`sweetgpuhang=90`) was
+    recovered in 4 ms and the kernel's GPU self-test passed after it. Before, a hang turned the GPU off until reboot.
+  - Mesa: compute shaders are limited to 256 vec4 of constants on a5xx. With 268 a kernel wrote outside its image
+    on the Adreno 530 (found with `mtlabitest`).
+  - sweetgl sets `CA_DISABLE_DETACHED=1` in backboardd. Without it CoreAnimation hands Maps's drawable to the display
+    as a layer of its own, and the kernel copies a swap's layers over each other without blending: the panel showed
+    the search card and the location dot without the map.
+- **Open:**
+  - Only Maps has drawn through it. Weather opened without asking for a device (no forecast data, so no animated
+    background) and Photos took a device and drew nothing with it on its welcome screen. Look Around, Safari's WebGL
+    and the poster extensions (ios-taimen got these as far as its notes say) are not tried.
+  - ios-taimen's GX power-cycle fallback for a hang the soft reset cannot clear (0372) is not ported: it is written
+    for the MSM8998's clock controller.
+  - The kernel could blend a swap's layers itself, which would let CoreAnimation detach Maps's drawable again and
+    save backboardd a full-screen copy per frame. Not measured.
+  - `mtlabitest`: the 4x depth/stencil resolve fails as on the Adreno 540, and a sampled sRGB texture is up to about
+    2/4095 off in the four values printed.
+- **Reference:** SourceQuality/ios-taimen `tools/sweetmtl`, `docs/taimen-metal-plan.md`, `NOTES-taimen.md` boots
+  164-270. Others: ios-umi (Turnip, Adreno 650), hakios (its own driver, "Arcturus").
 
 ### Fingerprint sensor as a home button (not possible with a plain driver)
 

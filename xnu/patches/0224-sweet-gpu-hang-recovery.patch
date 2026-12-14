@@ -1,0 +1,793 @@
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+index 1e34653..1f8bbf2 100644
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -77,6 +77,7 @@
+ #include <sys/param.h>
+ #include <sys/systm.h>
+ #include <sys/errno.h>
++#include <sys/proc.h>
+ #include <kern/clock.h>
+ #include <kern/thread.h>
+ #include <kern/sched_prim.h>
+@@ -138,7 +139,11 @@ void sweet_gpu_init(void);
+ #define R_RBBM_AHB_CNTL2        0x0095
+ #define R_RBBM_INT_0_STATUS     0x04e1
+ #define R_RBBM_STATUS           0x04f5
++#define R_RBBM_SW_RESET_CMD     0x0043  /* a5xx (0x37 is a6xx) */
+ #define R_VBIF_RR_QOS_ARB       0x3049
++#define R_VBIF_XIN_HALT_CTRL0   0x3080
++#define R_VBIF_XIN_HALT_CTRL1   0x3081
++#define R_RBBM_BLOCK_SW_RESET_CMD 0x0045
+ #define R_SECVID_TRUST_CNTL     0xf400
+ #define R_SECVID_TSB_BASE       0xf800
+ #define R_SECVID_TSB_SIZE       0xf802
+@@ -200,6 +205,7 @@ void sweet_gpu_init(void);
+ #define CP_ME_INIT              0x48
+ #define CP_SET_SECURE_MODE      0x66
+ #define CP_WAIT_FOR_IDLE        0x26
++#define CP_WAIT_REG_MEM         0x3c
+ #define CP_BLIT                 0x2c
+ #define CP_EVENT_WRITE          0x46
+ #define CP_SET_RENDER_MODE      0x6c
+@@ -451,8 +457,13 @@ smmu_identity(vm_offset_t smmu)
+ 	 * to the GPU (reads 0, writes dropped). Texture/vertex fetch reads a
+ 	 * little past buffer ends; with CFRE that hung the GPU (0154a/c).
+ 	 * Faults are still recorded in FSR/FAR: sweet_gpu_submit logs them.
++	 * 0224 (ios-taimen 0375): and HUPCF (bit 8), as Linux's qcom adreno SMMU
++	 * sets it "to keep the GPU from hanging": without it, while a fault sits
++	 * in FSR every later transaction of the bank is terminated too (there:
++	 * one bad read of a kernel, then every read of its shader and, after the
++	 * reset, of the CP's own ring and microcode returned 0).
+ 	 */
+-	SWR(cb, 0x0, (1u << 2) | (1u << 1) | 1u);
++	SWR(cb, 0x0, (1u << 8) | (1u << 2) | (1u << 1) | 1u);
+ 	SWR(smmu, 0x800, 1u << 31);             /* SMR0: stream 0 (gfx3d_user), mask 0 */
+ 	SWR(smmu, 0xc00, 0);                     /* S2CR0: translate, context bank 0 */
+ 	SWR(smmu, 0x68, 0);                      /* TLBIALLNSNH */
+@@ -1550,18 +1561,31 @@ static vm_offset_t g_gpu, g_scratch_va;
+ static uint64_t g_scratch, g_ksample4;
+ static uint32_t g_seq = 0x10000;
+ 
++/*
++ * 0362: g_ready is false for the few milliseconds a recovery takes, and the recovery runs under the VM lock
++ * (gpu_hung, gpu_recover). A call that finds it false waits for the lock and looks again, so it fails only when the
++ * service is off, not because it came in during a recovery. Boot 226: Maps's buffer allocation was refused during
++ * one (kIOReturnNotReady), and Mesa crashed on the missing buffer; boot 216's VectorKit aborted on "null buffer".
++ */
+ bool
+ sweet_gpu_ready(void)
+ {
+-	return g_ready;
++	if (g_ready) {
++		return true;
++	}
++	lck_mtx_lock(&sweet_gpu_vm_lock);
++	bool ready = g_ready;
++	lck_mtx_unlock(&sweet_gpu_vm_lock);
++	return ready;
+ }
+ 
+ static uint32_t rb_free(void);
++static void gpu_hung(const char *why);
+ 
+ int
+ sweet_gpu_quad(const struct sweet_gpu_quad *q)
+ {
+-	if (!g_ready) {
++	if (!sweet_gpu_ready()) {
+ 		return ENXIO;
+ 	}
+ 	static const uint32_t fmt_bpp[3] = {4, 1, 2}, fmt_code[3] = {TFMT5_8_8_8_8_UNORM, TFMT5_8_UNORM, TFMT5_8_8_UNORM};
+@@ -1655,11 +1679,8 @@ sweet_gpu_quad(const struct sweet_gpu_quad *q)
+ 	if (df >= 0) {
+ 		vm_cache((uint32_t)df, drow, drows);
+ 	}
+-	if (!done) {
+-		g_ready = false;        /* hung: no recovery yet, fail fast from now on */
+-		cp_state(g_gpu, "quad timeout:");
+-		smmu_faults(g_smmu, "quad timeout:");
+-		printf("SWEET GPU: quad timed out, GPU service off until reboot\n");
++	if (!done && g_ready) {
++		gpu_hung("quad timed out");
+ 	}
+ 	lck_mtx_unlock(&sweet_gpu_vm_lock);
+ 	return done ? 0 : ETIMEDOUT;
+@@ -1674,8 +1695,27 @@ sweet_gpu_quad(const struct sweet_gpu_quad *q)
+ static vm_offset_t g_fence_va;
+ static uint64_t g_fence_pa;
+ static uint32_t g_submit_seq;           /* last submitted */
++/* 0334: who submitted the last fences, for the hang report (kernel submits are not recorded) */
++#define SUBMITTERS 64
++static struct {
++	uint32_t seq;
++	int pid;
++	char name[20];
++	uint32_t nib;           /* 0377: its first IBs, to place the CP in a hang's IB1 */
++	struct {
++		uint64_t iova;
++		uint32_t dwords;
++	} ib[8];
++} g_subm[SUBMITTERS];
+ static uint32_t g_fence_seen;           /* fence value at g_fence_when */
+ static uint64_t g_fence_when;
++/*
++ * 0366: how long the fence may stand still before the GPU counts as hung (sweetgpustuck=MS, default 2000). Boots
++ * 226 and 232: hangs as Maps launched and as Look Around opened and closed, the GPU busy (RBBM_STATUS ef019fc1),
++ * so perhaps a long submit rather than a stuck one. 0367: a wait that blocks more than a second is logged with
++ * its submitter (0366 logged the fence's standstill between waits, idle time included).
++ */
++static uint32_t g_stuck_ms = 2000;
+ static int g_max_mhz = 300;
+ 
+ #define CP_INDIRECT_BUFFER_PFE  0x3f
+@@ -1716,15 +1756,422 @@ sweet_gpu_trace_tick(void)
+ 	}
+ }
+ 
+-/* VM lock held: declare the GPU hung. */
++/*
++ * xnu 0224: GPU hang recovery, from ios-taimen 0332, 0334, 0362, 0366, 0367 and 0373-0379 (written for the Adreno
++ * 540; the A530 values were already in that code). The numbers and boots in the comments from here on are that
++ * port's. Boot-args: sweetgpurecover (recoveries a minute, default 4), sweetgpustuck (ms), sweetgpuhang (test).
++ */
++/*
++ * 0332: hang recovery, as mainline's a5xx_recover: an RBBM soft reset, then the CP's bring-up
++ * again (cp_test's registers, ring and ME_INIT) with the zap shader resumed through TZ instead
++ * of loaded, CP_SET_SECURE_MODE 0, and the hung submits' fences written as done (their results
++ * are lost; Mesa emits a batch's whole state at its start, so later batches draw). At most
++ * sweetgpurecover times a boot (default 4; 0: off until reboot, as before).
++ */
++static uint64_t g_pm4, g_pfp;           /* the CP microcode (cp_test, service mode) */
++/*
++ * 0374: the microcode's own mappings and a checksum taken when the service starts, compared after a failed
++ * recovery. The GPU sees DRAM 2-8 GB identity-mapped (smmu_identity), the microcode in it: a runaway shader's
++ * stray writes there would leave a CP that no reset brings back (boots 252-254).
++ */
++static uint32_t g_pm4_len, g_pfp_len, g_ucode_sum, g_l1_sum;
++static vm_offset_t g_pm4_va, g_pfp_va;
++
++static uint32_t
++fnv_words(const volatile uint32_t *p, uint32_t bytes, uint32_t h)
++{
++	for (uint32_t i = 0; i < bytes / 4; i++) {
++		h = (h ^ p[i]) * 16777619u;
++	}
++	return h;
++}
++
++static uint32_t
++ucode_sum(void)
++{
++	if (g_pm4_va == 0 || g_pfp_va == 0) {
++		return 0;
++	}
++	uint32_t h = fnv_words((const volatile uint32_t *)(g_pm4_va + (g_pm4 & PAGE_MASK)), g_pm4_len, 2166136261u);
++	return fnv_words((const volatile uint32_t *)(g_pfp_va + (g_pfp & PAGE_MASK)), g_pfp_len, h);
++}
++
++static uint32_t
++l1_sum(void)
++{
++	/* the identity entries (2-7 GB) only: the GVA window's change as its tables are made */
++	return g_l1 != NULL ? fnv_words((const volatile uint32_t *)(g_l1 + 2), 6 * 8, 2166136261u) : 0;
++}
++static unsigned g_recoveries;
++static void smmu_report(void);
++
++/* a5xx_pm_resume's power islands and the subset of a5xx_hw_init this driver runs */
++static void
++hw_init_regs(vm_offset_t gpu, uint64_t pm4, uint64_t pfp, bool say)
++{
++	/*
++	 * a5xx_pm_resume (A530): power the RB/CCU and SP islands; without them
++	 * the CP hung on the first 2D blit (0126a, RBBM_STATUS c00001c3).
++	 */
++	gw(gpu, R_GPMU_RBCCU_POWER_CNTL, 0x778000);
++	bool rbccu = poll(gpu, R_GPMU_RBCCU_PWR_CLK_STATUS * 4, 1u << 20, 1u << 20, 1);
++	gw(gpu, R_GPMU_SP_POWER_CNTL, 0x778000);
++	bool sp = poll(gpu, R_GPMU_SP_PWR_CLK_STATUS * 4, 1u << 20, 1u << 20, 1);
++	if (say) {
++		printf("SWEET GPU: RBCCU power %s (%08x), SP power %s (%08x)\n", rbccu ? "on" : "TIMEOUT",
++		    gr(gpu, R_GPMU_RBCCU_PWR_CLK_STATUS), sp ? "on" : "TIMEOUT", gr(gpu, R_GPMU_SP_PWR_CLK_STATUS));
++	}
++
++	/* Subset of a5xx_hw_init (A530 values; GPMU firmware, CP_PROTECT left out). */
++	gw(gpu, R_VBIF_RR_QOS_ARB, 3);
++	gw(gpu, R_RBBM_PERFCTR_GPU_BUSY_MASKED, 0xffffffff);
++	gw(gpu, R_RBBM_AHB_CNTL0, 1);
++	gw(gpu, R_UCHE_CACHE_WAYS, 2);
++	gw64(gpu, R_UCHE_TRAP_BASE, 0x0001ffffffff0000ull);
++	gw64(gpu, R_UCHE_WRITE_THRU_BASE, 0x0001ffffffff0000ull);
++	gw64(gpu, R_UCHE_GMEM_RANGE_MIN, 0x00100000);
++	gw64(gpu, R_UCHE_GMEM_RANGE_MAX, 0x00100000 + 0x100000 - 1);   /* 1 MB GMEM */
++	gw(gpu, R_CP_MEQ_THRESHOLDS, 0x40);
++	gw(gpu, R_CP_MERCIU_SIZE, 0x40);
++	gw(gpu, R_CP_ROQ_THRESHOLDS_2, 0x80000060);
++	gw(gpu, R_CP_ROQ_THRESHOLDS_1, 0x40201b16);
++	gw(gpu, R_PC_DBG_ECO_CNTL, (0x400u << 11) | (0x300u << 22));
++	gw(gpu, R_UCHE_MODE_CNTL, 1u << 29);
++	gw(gpu, R_CP_CHICKEN_DBG, 0x02000000);
++	gw(gpu, R_RBBM_AHB_CNTL1, 0xa6ffffff);
++	gpu_hwcg(gpu);
++	gw(gpu, R_RBBM_AHB_CNTL2, 0x3f);
++	gw(gpu, R_TPL1_MODE_CNTL, 2u << 7);     /* highest bank bit 15 */
++	gw(gpu, R_RB_MODE_CNTL, 2u << 1);
++	gw(gpu, R_VPC_DBG_ECO_CNTL, gr(gpu, R_VPC_DBG_ECO_CNTL) | (1u << 10));
++	gw(gpu, R_SECVID_TSB_CNTL, 0);
++	gw64(gpu, R_SECVID_TSB_BASE, 0);
++	gw(gpu, R_SECVID_TSB_SIZE, 0);
++	/*
++	 * Every block in 64-bit mode (the CP alone was not enough: the 0127a
++	 * blit faulted at the source PA's low 32 bits).
++	 */
++	static const uint16_t addr_mode[] = {
++		0x0860 /* CP */, 0x0bc1 /* VSC */, 0x0c81 /* GRAS */, 0x0cc5 /* RB */, 0x0d01 /* PC */,
++		0x0e05 /* HLSQ */, 0x0e41 /* VFD */, 0x0e61 /* VPC */, 0x0e80 /* UCHE */, 0x0ec1 /* SP */,
++		0x0f01 /* TPL1 */, R_SECVID_TSB_ADDR_MODE,
++	};
++	for (unsigned i = 0; i < sizeof(addr_mode) / sizeof(addr_mode[0]); i++) {
++		gw(gpu, addr_mode[i], 1);
++	}
++	gw64(gpu, R_CP_ME_INSTR_BASE, pm4);
++	gw64(gpu, R_CP_PFP_INSTR_BASE, pfp);
++	gw64(gpu, R_CP_RB_BASE, rb_pa);
++	/* BUFSZ log2(16 KB / 8) = 11, BLKSZ log2(32 / 8) = 2 (mainline), NO_UPDATE */
++	gw(gpu, R_CP_RB_CNTL, 11u | (2u << 8) | (1u << 27));
++}
++
++static void
++me_init(void)
++{
++	emit(pkt7(CP_ME_INIT, 8));
++	emit(0x2f);
++	emit(0x3);
++	emit(0x20000000);
++	emit(0);
++	emit(0);
++	emit(0xb);              /* A530 token-end-sync workaround */
++	emit(0);
++	emit(0);
++}
++
++/*
++ * 0373: the VBIF drained and reset before the GPU is, as a5xx_pm_suspend does before a power collapse: its four
++ * XIN ports halted until they say so, released, then the VBIF bits of RBBM_BLOCK_SW_RESET_CMD pulsed (A530/A540,
++ * "to avoid issue with FIFO entries"). Boots 252-253: after an MPS kernel's terminated SMMU faults neither the soft
++ * reset nor a GX power cycle got the CP to read its ring again (RPTR 0, RBBM busy): the VBIF, which neither resets,
++ * held the stuck requests. True when the ports said halted.
++ */
++static bool
++vbif_halt_reset(vm_offset_t gpu)
++{
++	gw(gpu, R_VBIF_XIN_HALT_CTRL0, 0xf);
++	uint64_t deadline;
++	clock_interval_to_deadline(100, NSEC_PER_MSEC, &deadline);
++	bool halted = false;
++	while (!(halted = (gr(gpu, R_VBIF_XIN_HALT_CTRL1) & 0xf) == 0xf) && mach_absolute_time() < deadline) {
++	}
++	gw(gpu, R_VBIF_XIN_HALT_CTRL0, 0);
++	gw(gpu, R_RBBM_BLOCK_SW_RESET_CMD, 0x003c0000);
++	(void)gr(gpu, R_RBBM_BLOCK_SW_RESET_CMD);
++	gw(gpu, R_RBBM_BLOCK_SW_RESET_CMD, 0);
++	return halted;
++}
++
++/* VM lock held, g_ready false. */
++static bool
++gpu_recover(const char *why)
++{
++	/*
++	 * sweetgpurecover is a rate, recoveries within a minute (default 4), not a count for the boot (ios-taimen
++	 * 0379): a recovery takes a few ms, and a busy user can run through four stalls in a boot; the limit still
++	 * ends a loop of hangs. 0: off until reboot, as before.
++	 */
++	int max = 4;
++	(void)PE_parse_boot_argn("sweetgpurecover", &max, sizeof(max));
++	static uint64_t when[16];
++	uint64_t now = mach_absolute_time(), minute;
++	nanoseconds_to_absolutetime(60ull * NSEC_PER_SEC, &minute);
++	unsigned recent = 0;
++	for (unsigned i = 0; i < 16; i++) {
++		recent += when[i] != 0 && now - when[i] < minute;
++	}
++	if (g_gpu == 0 || g_pm4 == 0 || max <= 0 || recent >= (unsigned)MIN(max, 16)) {
++		if (max > 0 && recent >= (unsigned)MIN(max, 16)) {
++			printf("SWEET GPU: no recovery: %u in the last minute (sweetgpurecover=%d a minute), %u in all\n",
++			    recent, max, g_recoveries);
++		}
++		return false;
++	}
++	when[g_recoveries % 16] = now;
++	g_recoveries++;
++	uint64_t t0 = mach_absolute_time();
++	vm_offset_t gpu = g_gpu;
++	/* 0375: a fault left in CB0 FSR cleared first (write-1-to-clear), whatever HUPCF says */
++	if (g_smmu != 0) {
++		wr(g_smmu + 0x8000, 0x58, rd(g_smmu + 0x8000, 0x58));
++	}
++	/* ios-taimen 0372 cycles the GX power domain when this soft reset fails (MSM8998 clock controller); not ported */
++	const bool hard = false;
++	bool vbif = vbif_halt_reset(gpu);
++	if (!hard) {
++		gw(gpu, R_RBBM_SW_RESET_CMD, 1);
++		(void)gr(gpu, R_RBBM_SW_RESET_CMD);
++		delay(100);
++		gw(gpu, R_RBBM_SW_RESET_CMD, 0);
++		delay(1000);
++	}
++	uint32_t rptr = gr(gpu, R_CP_RB_RPTR), st = gr(gpu, R_RBBM_STATUS);
++	hw_init_regs(gpu, g_pm4, g_pfp, false);
++	rb_n = 0;
++	me_init();
++	volatile uint32_t *mark = (volatile uint32_t *)(g_scratch_va + 80);
++	mark[0] = 0;
++	mark[1] = 0;
++	flush_dcache64((addr64_t)g_scratch + 80, 8, TRUE);
++	emit(pkt7(CP_MEM_WRITE, 3));
++	emit((uint32_t)g_scratch + 80);
++	emit((uint32_t)(g_scratch >> 32));
++	emit(0x7ec0e700u | g_recoveries);
++	gw(gpu, R_CP_PFP_ME_CNTL, 0);   /* clear ME_HALT */
++	bool cp = kick(gpu);
++	delay(1000);
++	flush_dcache64((addr64_t)g_scratch + 80, 8, TRUE);
++	bool landed = mark[0] == (0x7ec0e700u | g_recoveries);
++	uint64_t r1 = 0;
++	int64_t r = -1;
++	bool secure_left = false;
++	if (cp && landed) {
++		/* qcom_scm_set_remote_state(SCM_GPU_ZAP_SHADER_RESUME 0, pas id): svc 1 (boot) cmd 0x0a */
++		r = scm_call(1, 0x0a, 2, 0, GPU_PAS_ID, 0, &r1);
++		if (r == 0) {
++			emit(pkt7(CP_SET_SECURE_MODE, 1));
++			emit(0);
++			emit(pkt7(CP_MEM_WRITE, 3));
++			emit((uint32_t)g_scratch + 84);
++			emit((uint32_t)(g_scratch >> 32));
++			emit(0x5ec0de00u | g_recoveries);
++			bool k = kick(gpu);
++			delay(1000);
++			flush_dcache64((addr64_t)g_scratch + 80, 8, TRUE);
++			secure_left = k && mark[1] == (0x5ec0de00u | g_recoveries);
++		}
++	}
++	if (!(cp && landed && secure_left)) {
++		cp_state(gpu, "recovery failed:");
++		uint32_t us = ucode_sum(), ls = l1_sum();
++		printf("SWEET GPU: after the failed reset: CP microcode %s (%08x, %08x at the start), CB0 L1 table %s\n",
++		    us == g_ucode_sum ? "intact" : "CHANGED", us, g_ucode_sum, ls == g_l1_sum ? "intact" : "CHANGED");
++		printf("SWEET GPU: recovery %u%s FAILED (%s): VBIF %s; RPTR after reset %u, RBBM_STATUS %08x; ring %s, "
++		    "marker %08x, zap resume %lld/%llx, secure mode %s\n", g_recoveries, hard ? " (GX power cycle)" : "", why,
++		    vbif ? "halted" : "NOT halted", rptr, st, cp ? "read" : "NOT read", mark[0], r, r1,
++		    secure_left ? "left" : "NOT left");
++		return false;
++	}
++	/* the hung submits' fences and the kernel quads' as done, by the CPU and then by the CP */
++	*(volatile uint32_t *)g_fence_va = g_submit_seq;
++	flush_dcache64((addr64_t)g_fence_pa, 64, TRUE);
++	*(volatile uint32_t *)(g_scratch_va + 64) = g_seq;
++	flush_dcache64((addr64_t)g_scratch + 64, 4, TRUE);
++	emit(pkt7(CP_EVENT_WRITE, 4));
++	emit(CACHE_FLUSH_TS);
++	emit((uint32_t)g_fence_pa);
++	emit((uint32_t)(g_fence_pa >> 32));
++	emit(g_submit_seq);
++	(void)kick(gpu);
++	g_fence_seen = g_submit_seq;
++	g_fence_when = 0;
++	smmu_report();
++	g_ready = true;
++	printf("SWEET GPU: recovered (%s) in %llu ms: VBIF %s, %s (RPTR %u, RBBM_STATUS %08x), CP restarted, zap resumed, "
++	    "secure mode left, fences done up to %u (recovery %u; %u in the last minute, %d allowed)\n", why,
++	    usecs(mach_absolute_time() - t0) / 1000, vbif ? "halted" : "NOT halted", hard ? "GX power cycle" : "soft reset",
++	    rptr, st, g_submit_seq, g_recoveries, recent + 1, max);
++	return true;
++}
++
++/*
++ * 0376: a hang's command stream, for the PC to decode (tools/pm4dump.py): where IB1 and IB2 stand (the
++ * CP's fetch address and the dwords it has left) and the dwords around it, 64 before and 192 after. A GPU VA in
++ * the window is looked up in the mappings; below it the identity map holds (VA = PA). Boot 259: backboardd's
++ * submit stood still mid-ring as Look Around opened, with no SMMU fault to say why. VM lock held.
++ */
++extern unsigned int ml_phys_read_word(vm_offset_t paddr);
++
++static bool
++gva_pa(uint64_t va, uint64_t *pa)
++{
++	if (va < GVA_BASE) {
++		*pa = va;
++		return va >= 0x80000000ull;
++	}
++	if (g_maps == NULL || g_owner == NULL || va - GVA_BASE >= (uint64_t)GVA_PAGES * PAGE_SIZE) {
++		return false;
++	}
++	uint32_t m = g_owner[(va - GVA_BASE) / PAGE_SIZE];
++	if (m == 0 || m == VM_GUARD || va < g_maps[m].va) {
++		return false;
++	}
++	uint64_t k = (va - g_maps[m].va) / PAGE_SIZE;
++	if (k >= g_maps[m].npages) {
++		return false;
++	}
++	*pa = g_maps[m].pa[k] + (va & PAGE_MASK);
++	return true;
++}
++
++static uint32_t
++phys_word(uint64_t va, bool *ok)
++{
++	uint64_t pa;
++	*ok = gva_pa(va, &pa);
++	return *ok ? ml_phys_read_word((vm_offset_t)pa) : 0;
++}
++
++/*
++ * 0377: CP_IB1_BASE and CP_IB2_BASE hold where an IB starts (boot 260: both page-aligned), *_BUFSZ the dwords the CP
++ * has left of it. IB1's size comes from the hung submit's IB list, IB2's from the CP_INDIRECT_BUFFER packet in IB1
++ * that names it; the window is then 64 dwords before the CP's place and 192 after (from the start when a size is
++ * unknown).
++ */
++static uint32_t
++ib2_size(uint64_t ib1, uint32_t ib1_dwords, uint64_t ib2)
++{
++	for (uint32_t i = 0; i < ib1_dwords && i < 16384;) {
++		bool ok;
++		uint32_t h = phys_word(ib1 + 4ull * i, &ok);
++		if (!ok) {
++			break;
++		}
++		uint32_t t = h >> 28, len;
++		if (t == 4) {
++			len = 1 + (h & 0x7f);
++		} else if (t == 7) {
++			len = 1 + (h & 0x7fff);
++			uint32_t op = (h >> 16) & 0x7f;
++			if ((op == 0x3f || op == 0x37) && (h & 0x7fff) >= 3) {
++				bool a, b, c;
++				uint64_t at = phys_word(ib1 + 4ull * (i + 1), &a) | (uint64_t)phys_word(ib1 + 4ull * (i + 2), &b) << 32;
++				uint32_t sz = phys_word(ib1 + 4ull * (i + 3), &c);
++				if (a && b && c && at == ib2) {
++					return sz;
++				}
++			}
++		} else {
++			break;          /* not a packet: lost the thread */
++		}
++		i += len;
++	}
++	return 0;
++}
++
++static void
++ib_dump(vm_offset_t gpu, uint32_t hung)
++{
++	static unsigned dumped;
++	if (dumped++ >= 3) {
++		return;
++	}
++	uint64_t base1 = ((uint64_t)gr(gpu, 0xb20) << 32) | gr(gpu, 0xb1f), base2 = ((uint64_t)gr(gpu, 0xb23) << 32) | gr(gpu, 0xb22);
++	uint32_t left1 = gr(gpu, 0xb21), left2 = gr(gpu, 0xb24), size1 = 0;
++	if (g_subm[hung % SUBMITTERS].seq == hung) {
++		for (uint32_t i = 0; i < g_subm[hung % SUBMITTERS].nib && i < 8; i++) {
++			if (g_subm[hung % SUBMITTERS].ib[i].iova == base1) {
++				size1 = g_subm[hung % SUBMITTERS].ib[i].dwords;
++			}
++		}
++	}
++	/*
++	 * 0378: else from the ring, where every IB went in as a CP_INDIRECT_BUFFER_PFE with its size: the last such
++	 * packet naming IB1 before the CP's read pointer (boot 261: Maps's hung IB1 was not among the first unfinished
++	 * submit's first eight IBs)
++	 */
++	if (size1 == 0 && base1 != 0 && rb != NULL) {
++		uint32_t rptr = gr(gpu, R_CP_RB_RPTR) & (RB_DWORDS - 1);
++		for (uint32_t k = 1; k <= RB_DWORDS && size1 == 0; k++) {
++			uint32_t i = (rptr - k) & (RB_DWORDS - 1);
++			if ((rb[i] >> 28) == 7 && ((rb[i] >> 16) & 0x7f) == 0x3f && (rb[i] & 0x7fff) == 3 &&
++			    (rb[(i + 1) & (RB_DWORDS - 1)] | (uint64_t)rb[(i + 2) & (RB_DWORDS - 1)] << 32) == base1) {
++				size1 = rb[(i + 3) & (RB_DWORDS - 1)];
++			}
++		}
++	}
++	/* IB2's size from the IB1 packet naming it: IB1 scanned to its size, or its first 4096 dwords */
++	uint32_t size2 = base1 != 0 && base2 != 0 ? ib2_size(base1, size1 != 0 ? size1 : 4096, base2) : 0;
++	const struct {
++		const char *name;
++		uint64_t base;
++		uint32_t left, size;
++	} ib[2] = { { "IB1", base1, left1, size1 }, { "IB2", base2, left2, size2 } };
++	for (int i = 0; i < 2; i++) {
++		printf("SWEET GPU: hang %s at %llx, %u dwords left of %u\n", ib[i].name, ib[i].base, ib[i].left, ib[i].size);
++		if (ib[i].base == 0) {
++			continue;
++		}
++		uint32_t pos = ib[i].size >= ib[i].left ? ib[i].size - ib[i].left : 0;
++		uint32_t first = pos > 64 ? (pos - 64) & ~7u : 0;
++		uint32_t last = ib[i].size != 0 ? MIN(ib[i].size, pos + 192) : 256;
++		for (uint32_t d = first; d < last; d += 8) {
++			uint64_t va = ib[i].base + 4ull * d;
++			uint32_t w[8];
++			bool ok = true;
++			for (int j = 0; j < 8 && ok; j++) {
++				w[j] = phys_word(va + 4 * j, &ok);
++			}
++			if (!ok) {
++				printf("SWEET GPU: hang %s %llx: not mapped\n", ib[i].name, va);
++				break;
++			}
++			printf("SWEET GPU: hang %s %llx%s %08x %08x %08x %08x %08x %08x %08x %08x\n", ib[i].name, va,
++			    d <= pos && pos < d + 8 ? "*" : ":", w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
++		}
++	}
++}
++
++/* VM lock held: declare the GPU hung, then recover it if we can. */
+ static void
+ gpu_hung(const char *why)
+ {
+ 	g_ready = false;
+ 	cp_state(g_gpu, why);
+ 	smmu_faults(g_smmu, why);
+-	printf("SWEET GPU: %s: fence %u, submitted %u: GPU service off until reboot\n", why,
+-	    fence_now(), g_submit_seq);
++	uint32_t f = fence_now(), first = f + 1;
++	ib_dump(g_gpu, first);
++	if (g_subm[first % SUBMITTERS].seq == first) {
++		printf("SWEET GPU: hung (%s): fence %u, submitted %u; the first unfinished submit (%u) is %s's [%d]\n", why,
++		    f, g_submit_seq, first, g_subm[first % SUBMITTERS].name, g_subm[first % SUBMITTERS].pid);
++	} else {
++		printf("SWEET GPU: hung (%s): fence %u, submitted %u; the first unfinished submit (%u) is the kernel's\n",
++		    why, f, g_submit_seq, first);
++	}
++	if (!gpu_recover(why)) {
++		printf("SWEET GPU: GPU service off until reboot\n");
++	}
+ }
+ 
+ /* VM lock held: log (rate-limited) and clear a recorded SMMU fault, with the mapping below it. */
+@@ -1759,7 +2206,7 @@ smmu_report(void)
+ int
+ sweet_gpu_submit(const struct sweet_gpu_ib *ib, uint32_t n, uint32_t *seqno)
+ {
+-	if (!g_ready || g_fence_va == 0) {
++	if (!sweet_gpu_ready() || g_fence_va == 0) {
+ 		return ENXIO;
+ 	}
+ 	if (n == 0 || n > SWEET_GPU_MAX_IBS) {
+@@ -1781,7 +2228,8 @@ sweet_gpu_submit(const struct sweet_gpu_ib *ib, uint32_t n, uint32_t *seqno)
+ 	while (ret == 0 && g_ready && rb_free() < need) {
+ 		if (mach_absolute_time() > deadline) {
+ 			gpu_hung("submit: ring full");
+-			ret = ETIMEDOUT;
++			ret = g_ready ? 0 : ETIMEDOUT;
++			clock_interval_to_deadline(500, NSEC_PER_MSEC, &deadline);
+ 		}
+ 	}
+ 	if (ret == 0 && !g_ready) {
+@@ -1796,6 +2244,14 @@ sweet_gpu_submit(const struct sweet_gpu_ib *ib, uint32_t n, uint32_t *seqno)
+ 		}
+ 		emit(pkt7(CP_SET_RENDER_MODE, 5)); emit(0); emit(0); emit(0); emit(0); emit(0);
+ 		uint32_t seq = ++g_submit_seq;
++		g_subm[seq % SUBMITTERS].seq = seq;
++		g_subm[seq % SUBMITTERS].pid = proc_selfpid();
++		g_subm[seq % SUBMITTERS].nib = n;
++		for (uint32_t i = 0; i < n && i < 8; i++) {
++			g_subm[seq % SUBMITTERS].ib[i].iova = ib[i].iova;
++			g_subm[seq % SUBMITTERS].ib[i].dwords = ib[i].dwords;
++		}
++		proc_selfname(g_subm[seq % SUBMITTERS].name, sizeof(g_subm[0].name));
+ 		emit(pkt7(CP_EVENT_WRITE, 4)); emit(CACHE_FLUSH_TS);
+ 		emit((uint32_t)g_fence_pa); emit((uint32_t)(g_fence_pa >> 32)); emit(seq);
+ 		flush_dcache64((addr64_t)rb_pa, PAGE_SIZE, TRUE);
+@@ -1880,9 +2336,18 @@ sweet_gpu_wait(uint32_t seqno, uint32_t timeout_ms)
+ 	clock_interval_to_deadline(timeout_ms, NSEC_PER_MSEC, &deadline);
+ 	clock_interval_to_deadline(2, NSEC_PER_MSEC, &spin_until);
+ 	bool waited = false;
++	uint64_t t0 = mach_absolute_time();
+ 	for (;;) {
+ 		uint32_t f = fence_now();
+ 		if ((int32_t)(f - seqno) >= 0) {
++			static unsigned slow_logged;
++			uint64_t blocked = usecs(mach_absolute_time() - t0);
++			if (blocked > 1000000 && slow_logged < 20) {
++				slow_logged++;
++				printf("SWEET GPU: slow: a wait for fence %u (%s's submit) blocked %llu ms\n", seqno,
++				    g_subm[seqno % SUBMITTERS].seq == seqno ? g_subm[seqno % SUBMITTERS].name : "an earlier",
++				    blocked / 1000);
++			}
+ 			if (waited) {
+ 				sweet_trace_event(7, seqno, f);
+ 			}
+@@ -1892,7 +2357,7 @@ sweet_gpu_wait(uint32_t seqno, uint32_t timeout_ms)
+ 			waited = true;
+ 			sweet_trace_event(6, seqno, f);
+ 		}
+-		if (!g_ready) {
++		if (!sweet_gpu_ready()) {       /* a recovery writes the hung submits' fences as done */
+ 			return ENXIO;
+ 		}
+ 		uint64_t now = mach_absolute_time();
+@@ -1900,8 +2365,8 @@ sweet_gpu_wait(uint32_t seqno, uint32_t timeout_ms)
+ 		if (f != g_fence_seen || g_fence_when == 0) {
+ 			g_fence_seen = f;
+ 			g_fence_when = now;
+-		} else if (g_ready && f != g_submit_seq && usecs(now - g_fence_when) > 2000000) {
+-			gpu_hung("wait: fence stuck 2 s");
++		} else if (g_ready && f != g_submit_seq && usecs(now - g_fence_when) > (uint64_t)g_stuck_ms * 1000) {
++			gpu_hung("wait: fence stuck");
+ 		}
+ 		lck_mtx_unlock(&sweet_gpu_vm_lock);
+ 		if (now > deadline) {
+@@ -2238,6 +2703,62 @@ compute_test(vm_offset_t gpu, vm_offset_t smmu, vm_offset_t scratch_va, uint64_t
+ }
+ 
+ /* Step 2: command processor. */
++/*
++ * 0332: sweetgpuhang=S: S seconds after the service is up, hang the CP on purpose (a
++ * CP_WAIT_REG_MEM on a word never written, in the ring), wait for the fence, and check the
++ * GPU again after the recovery.
++ */
++static void
++hang_test(void *arg, wait_result_t result)
++{
++	(void)result;
++	gpu_sleep((unsigned)(uintptr_t)arg);
++	lck_mtx_lock(&sweet_gpu_vm_lock);
++	if (!g_ready || rb_free() < 64) {
++		lck_mtx_unlock(&sweet_gpu_vm_lock);
++		printf("SWEET GPU: hang test: service not up or ring full, not run\n");
++		return;
++	}
++	*(volatile uint32_t *)(g_scratch_va + 88) = 0;
++	flush_dcache64((addr64_t)g_scratch + 88, 4, TRUE);
++	emit(pkt7(CP_WAIT_REG_MEM, 6));
++	emit(3u | (1u << 4));           /* WRITE_EQ, poll memory */
++	emit((uint32_t)g_scratch + 88);
++	emit((uint32_t)(g_scratch >> 32));
++	emit(0xbadc0de1u);
++	emit(0xffffffffu);
++	emit(16);
++	uint32_t seq = ++g_submit_seq;
++	emit(pkt7(CP_EVENT_WRITE, 4));
++	emit(CACHE_FLUSH_TS);
++	emit((uint32_t)g_fence_pa);
++	emit((uint32_t)(g_fence_pa >> 32));
++	emit(seq);
++	flush_dcache64((addr64_t)rb_pa, RB_DWORDS * 4, TRUE);
++	gw(g_gpu, R_CP_RB_WPTR, rb_n);
++	lck_mtx_unlock(&sweet_gpu_vm_lock);
++	printf("SWEET GPU: hang test: the CP waits for a word never written (fence %u)\n", seq);
++	uint64_t t0 = mach_absolute_time();
++	int r = sweet_gpu_wait(seq, 15000);
++	printf("SWEET GPU: hang test: wait -> %d after %llu ms; service %s, %u recoveries\n", r,
++	    usecs(mach_absolute_time() - t0) / 1000, g_ready ? "up" : "OFF", g_recoveries);
++	if (g_ready) {
++		api_selftest();
++	}
++}
++
++static void
++hang_test_start(void)
++{
++	int secs = 0;
++	thread_t thread;
++	if (PE_parse_boot_argn("sweetgpuhang", &secs, sizeof(secs)) && secs > 0 &&
++	    kernel_thread_start(hang_test, (void *)(uintptr_t)secs, &thread) == KERN_SUCCESS) {
++		printf("SWEET GPU: hang test in %d s (sweetgpuhang)\n", secs);
++		thread_deallocate(thread);
++	}
++}
++
+ static void
+ cp_test(vm_offset_t gpu, int level)
+ {
+@@ -2272,71 +2793,11 @@ cp_test(vm_offset_t gpu, int level)
+ 	flush_dcache64((addr64_t)pfp, pfp_len, TRUE);
+ 	gpu_wait(11);
+ 
+-	/*
+-	 * a5xx_pm_resume (A530): power the RB/CCU and SP islands; without them
+-	 * the CP hung on the first 2D blit (0126a, RBBM_STATUS c00001c3).
+-	 */
+-	gw(gpu, R_GPMU_RBCCU_POWER_CNTL, 0x778000);
+-	bool rbccu = poll(gpu, R_GPMU_RBCCU_PWR_CLK_STATUS * 4, 1u << 20, 1u << 20, 1);
+-	gw(gpu, R_GPMU_SP_POWER_CNTL, 0x778000);
+-	bool sp = poll(gpu, R_GPMU_SP_PWR_CLK_STATUS * 4, 1u << 20, 1u << 20, 1);
+-	printf("SWEET GPU: RBCCU power %s (%08x), SP power %s (%08x)\n", rbccu ? "on" : "TIMEOUT",
+-	    gr(gpu, R_GPMU_RBCCU_PWR_CLK_STATUS), sp ? "on" : "TIMEOUT", gr(gpu, R_GPMU_SP_PWR_CLK_STATUS));
+-
+-	/* Subset of a5xx_hw_init (A530 values; GPMU firmware, CP_PROTECT left out). */
+-	gw(gpu, R_VBIF_RR_QOS_ARB, 3);
+-	gw(gpu, R_RBBM_PERFCTR_GPU_BUSY_MASKED, 0xffffffff);
+-	gw(gpu, R_RBBM_AHB_CNTL0, 1);
+-	gw(gpu, R_UCHE_CACHE_WAYS, 2);
+-	gw64(gpu, R_UCHE_TRAP_BASE, 0x0001ffffffff0000ull);
+-	gw64(gpu, R_UCHE_WRITE_THRU_BASE, 0x0001ffffffff0000ull);
+-	gw64(gpu, R_UCHE_GMEM_RANGE_MIN, 0x00100000);
+-	gw64(gpu, R_UCHE_GMEM_RANGE_MAX, 0x00100000 + 0x100000 - 1);   /* 1 MB GMEM */
+-	gw(gpu, R_CP_MEQ_THRESHOLDS, 0x40);
+-	gw(gpu, R_CP_MERCIU_SIZE, 0x40);
+-	gw(gpu, R_CP_ROQ_THRESHOLDS_2, 0x80000060);
+-	gw(gpu, R_CP_ROQ_THRESHOLDS_1, 0x40201b16);
+-	gw(gpu, R_PC_DBG_ECO_CNTL, (0x400u << 11) | (0x300u << 22));
+-	gw(gpu, R_UCHE_MODE_CNTL, 1u << 29);
+-	gw(gpu, R_CP_CHICKEN_DBG, 0x02000000);
+-	gw(gpu, R_RBBM_AHB_CNTL1, 0xa6ffffff);
+-	gpu_hwcg(gpu);
+-	gw(gpu, R_RBBM_AHB_CNTL2, 0x3f);
+-	gw(gpu, R_TPL1_MODE_CNTL, 2u << 7);     /* highest bank bit 15 */
+-	gw(gpu, R_RB_MODE_CNTL, 2u << 1);
+-	gw(gpu, R_VPC_DBG_ECO_CNTL, gr(gpu, R_VPC_DBG_ECO_CNTL) | (1u << 10));
+-	gw(gpu, R_SECVID_TSB_CNTL, 0);
+-	gw64(gpu, R_SECVID_TSB_BASE, 0);
+-	gw(gpu, R_SECVID_TSB_SIZE, 0);
+-	/*
+-	 * Every block in 64-bit mode (the CP alone was not enough: the 0127a
+-	 * blit faulted at the source PA's low 32 bits).
+-	 */
+-	static const uint16_t addr_mode[] = {
+-		0x0860 /* CP */, 0x0bc1 /* VSC */, 0x0c81 /* GRAS */, 0x0cc5 /* RB */, 0x0d01 /* PC */,
+-		0x0e05 /* HLSQ */, 0x0e41 /* VFD */, 0x0e61 /* VPC */, 0x0e80 /* UCHE */, 0x0ec1 /* SP */,
+-		0x0f01 /* TPL1 */, R_SECVID_TSB_ADDR_MODE,
+-	};
+-	for (unsigned i = 0; i < sizeof(addr_mode) / sizeof(addr_mode[0]); i++) {
+-		gw(gpu, addr_mode[i], 1);
+-	}
+-	gw64(gpu, R_CP_ME_INSTR_BASE, pm4);
+-	gw64(gpu, R_CP_PFP_INSTR_BASE, pfp);
+-	gw64(gpu, R_CP_RB_BASE, rb_pa);
+-	/* BUFSZ log2(16 KB / 8) = 11, BLKSZ log2(32 / 8) = 2 (mainline), NO_UPDATE */
+-	gw(gpu, R_CP_RB_CNTL, 11u | (2u << 8) | (1u << 27));
++	hw_init_regs(gpu, pm4, pfp, true);
+ 	cp_state(gpu, "before ME start:");
+ 
+ 	rb_n = 0;
+-	emit(pkt7(CP_ME_INIT, 8));
+-	emit(0x2f);
+-	emit(0x3);
+-	emit(0x20000000);
+-	emit(0);
+-	emit(0);
+-	emit(0xb);              /* A530 token-end-sync workaround */
+-	emit(0);
+-	emit(0);
++	me_init();
+ 	emit(pkt7(CP_MEM_WRITE, 3));
+ 	emit((uint32_t)scratch);
+ 	emit((uint32_t)(scratch >> 32));
+@@ -2385,6 +2846,14 @@ cp_test(vm_offset_t gpu, int level)
+ 			g_gpu = gpu;
+ 			g_scratch = scratch;
+ 			g_scratch_va = scratch_va;
++			g_pm4 = pm4;
++			g_pfp = pfp;
++			g_pm4_len = pm4_len;
++			g_pfp_len = pfp_len;
++			g_pm4_va = ml_io_map(trunc_page_64(pm4), round_page_64((pm4 & PAGE_MASK) + pm4_len));
++			g_pfp_va = ml_io_map(trunc_page_64(pfp), round_page_64((pfp & PAGE_MASK) + pfp_len));
++			g_ucode_sum = ucode_sum();
++			g_l1_sum = l1_sum();
+ 			g_ready = true;
+ 			printf("SWEET GPU: service ready (300 MHz, GPU VA window 8-16 GB)\n");
+ 			api_selftest();
+@@ -2407,6 +2876,7 @@ cp_test(vm_offset_t gpu, int level)
+ 			} else {
+ 				printf("SWEET GPU: full-screen quad %llu us at 300 MHz\n", us300);
+ 			}
++			hang_test_start();
+ 			return;
+ 		}
+ 		if (level >= 7) {
+@@ -2590,6 +3060,10 @@ sweet_gpu_init(void)
+ 	if (!PE_parse_boot_argn("sweetgpu", &on, sizeof(on)) || on == 0) {
+ 		return;
+ 	}
++	if (PE_parse_boot_argn("sweetgpustuck", &g_stuck_ms, sizeof(g_stuck_ms))) {
++		g_stuck_ms = g_stuck_ms < 500 ? 500 : g_stuck_ms;
++		printf("SWEET GPU: a fence still for %u ms counts as a hang (sweetgpustuck)\n", g_stuck_ms);
++	}
+ 	if (kernel_thread_start(gpu_thread, (void *)(uintptr_t)on, &thread) == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
+ 	}

@@ -6,6 +6,7 @@
 #   their copy; they take the new one when they start again.
 # - /private/var/sweetmtl/clients (default test/mtltest.clients): the processes that get a Metal device.
 # - the test tools in /var/root/mtl.
+# - /private/var/sweetmtl/log: a client without a stderr of its own writes LOGDIR/<process>.log there.
 # PHONE=root@host picks another address (the phone's Wi-Fi one).
 set -e
 H=$(cd "$(dirname "$0")" && pwd)
@@ -13,7 +14,7 @@ O=${OUT:-$H/out/ios}
 P=${PHONE:-root@192.168.7.2}
 C=${1:-$H/test/mtltest.clients}
 B=/System/Library/Extensions/SweetMetal.bundle
-ssh "$P" "mkdir -p $B/_CodeSignature /private/var/sweetmtl/cache /var/root/mtl && chmod 777 /private/var/sweetmtl/cache"
+ssh "$P" "mkdir -p $B/_CodeSignature /private/var/sweetmtl/cache /private/var/sweetmtl/log /var/root/mtl && chmod 777 /private/var/sweetmtl/cache /private/var/sweetmtl/log"
 scp -q "$O/SweetMetal.bundle/SweetMetal" "$P:$B/SweetMetal.new"
 scp -q "$O/SweetMetal.bundle/Info.plist" "$P:$B/Info.plist"
 scp -q "$O/SweetMetal.bundle/_CodeSignature/CodeResources" "$P:$B/_CodeSignature/CodeResources"

@@ -19,6 +19,7 @@ This project ports Apple's open-source XNU kernel (xnu-8796, the iOS 16 generati
 - **HEIC images decode** (patches 0210-0214): iOS's software HEVC decoder was there all along; our IOSurface stood in its way. All 16 stock wallpaper HEIC files decode on the phone and match the same files decoded on a Mac to within 2 levels per channel.
 - **Video plays in Safari** (patch 0215 and `sweetgl`): 640x360 H.264 and HEVC test clips play with the right picture; H.264 held 30 frames/s with none dropped in the best run, with more drops when the SoC is thermally throttled or two clips decode at once. No sound yet.
 - **The speaker works** (patch 0209): iOS's sounds play through the audio DSP (ADSP) and the TFA9891 amplifier.
+- **Metal for the apps on a list** (patches 0223, 0224 and `tools/sweetmtl`, from ios-taimen): Maps draws its map, with labels, the location dot and its controls, and pans. The apps named in `/private/var/sweetmtl/clients` get a Metal device that runs on Mesa's freedreno driver; backboardd and SpringBoard keep the OpenGL ES renderer. A hung GPU is reset and restarted by the kernel (4 ms in the test) instead of staying off until the next boot. Boot-arg `sweetmtl=1`.
   It needs the phone's own ADSP firmware (`adsp.mdt`, `adsp.b02`-`b09` from the modem partition) in
   `/usr/standalone/firmware/sailfish-audio/` on the iOS root; without it there is no sound and nothing else changes.
   The level is capped 20 dB under full scale (`sailfishaudiobelow`, eighths of a dB), because the amplifier runs
@@ -51,7 +52,7 @@ This project ports Apple's open-source XNU kernel (xnu-8796, the iOS 16 generati
 - **No Bluetooth, cellular, microphones, camera, sensors, GPS, Touch ID or SEP.**
 - **Wi-Fi is WPA2-PSK only** (no WPA3, enterprise or open networks yet); 5 GHz is scanned passively, and turning Wi-Fi off does not power the chip down.
 - **No hardware video decoder.** HEIC images and video (H.264, HEVC) decode in software (see Status), so large or high-bitrate video will be slow. The root build still converts the stock wallpapers' HEIC layers to PNG (`tools/wallpaper-heic2png.sh`); that step predates the fix and has not been retired yet.
-- **No Metal.** CoreAnimation falls back to its OpenGL ES renderer, which is what runs on the GPU. Apps that need Metal do not work.
+- **Metal is partial.** Only apps on the plug-in's client list get a device, and only Maps has been run on it. Look Around, Weather's animated backgrounds, Photos' editing, Safari's WebGL and third-party apps are untested; CoreAnimation itself still renders with OpenGL ES.
 - **No thermal management:** keep turbo off for normal use.
 - **Security is off:** permissive code signing (AMFI) and sandbox policies, a stub AppleKeyStore, no data protection. Do not put anything personal on it.
 
@@ -145,6 +146,7 @@ Not done: tweak injection (ElleKit needs a hook into launchd's spawns that a jai
 | `shim/` | The boot shim (`build-pixel.sh`, `pixel.c`, console, pstore) |
 | `tools/mkadt.py`, `tools/mkpayload.py` | Apple Device Tree generator and kernel payload packer |
 | `tools/sweetgl/` | `sweetgl.dylib`: Mesa freedreno + libdrm/msm emulation over the kernel GPU driver + the EAGL shim for CoreAnimation (Mesa itself is fetched and built by `mesa-setup.sh`) |
+| `tools/sweetmtl/` | The Metal device: a Metal plug-in bundle (`SweetMetal.bundle`), a bridge and runtime in Rust, the metal2vulkan shader translator (fetched by `m2v-fetch.sh`) and a C shim on Mesa's Gallium freedreno driver; test tools, `build-ios.sh`, `push.sh` (install over SSH). Its README has the details |
 | `tools/sweet-trace/` | Performance tooling for the tracer in the kernel (see below): `dump-pull.py` fetches traces and screenshots from the phone, `trace.py` / `swipes.py` / `events.py` analyse them, `late.py` / `presents.py` / `cpus.py` / `appcost.py` look at late frames, panel cadence and core placement, `bench/std.txt` is the standard touch script (`cc-today.txt`, `cc-heat.txt`: the Control Center tests) |
 | `tools/gpu-shaders/`, `tools/ir3asm/` | Hand-written Adreno compute shaders used by the kernel (frame scaling, self-tests) and their assembler |
 | `tools/phonectl.py` | Computer side of the USB link: live kernel log, taps, swipes, keys, screenshots, restart into the boot loader |
@@ -153,7 +155,7 @@ Not done: tweak injection (ElleKit needs a hook into launchd's spawns that a jai
 
 ## Notable kernel pieces
 
-- `bsd/dev/sweet_gpu.c`, `iokit/Kernel/arm/SweetGPU.cpp`: Adreno 530 bring-up and a msm-style buffer/submit interface for user space.
+- `bsd/dev/sweet_gpu.c`, `iokit/Kernel/arm/SweetGPU.cpp`: Adreno 530 bring-up and a msm-style buffer/submit interface for user space. A hang (a fence that stands still for 2 s) is recovered: bus halt, soft reset, command processor and zap shader restarted, the hung submits' fences written as done (patch 0224).
 - `iokit/Kernel/arm/SweetSurface.cpp`, `SweetFramebuffer.cpp`: IOSurface and IOMobileFramebuffer (`AppleCLCD`) as backboardd expects them; GPU present into double-buffered panel memory.
 - `bsd/dev/sweet_rpm.c`: talks to the RPM like Linux (GLINK, smd-rpm) for regulators, clocks, DDR and the memory rail.
 - `bsd/dev/sailfish_wlan.c`, `iokit/Kernel/arm/SailfishWLAN.cpp`: the QCA6174 Wi-Fi driver and its Apple80211 / IONetworking face for wifid and configd (Apple's IONetworkingFamily is staged into the kernel by `xnu/patches/0175-stage-ionetworking.sh`).
@@ -214,6 +216,8 @@ In the Control Center test 4 % of the frames are late, in the Today view test 6â
 
 - [dipa-studio/ios-sweet](https://github.com/dipa-studio/ios-sweet): the original XNU-on-Qualcomm port this builds on.
 - [Mesa](https://mesa3d.org/) / freedreno: the open-source Adreno driver that renders iOS here.
+- [SourceQuality/ios-taimen](https://github.com/SourceQuality/ios-taimen): `tools/sweetmtl` (the Metal runtime on Gallium, the kernel's GPU hang recovery) and many of the patches named above; its Metal frontend and bridge come from dipa-studio's ios-flame (MIT).
+- [steelbrain/metal2vulkan](https://github.com/steelbrain/metal2vulkan): the Metal shader translator (fetched at build time, not copied here).
 - [MakrSas/ios-topaz](https://github.com/MakrSas/ios-topaz): the IOAcceleratorES and IOKit-quiesce findings behind the faster boot.
 - Apple's open-source XNU, and [blacktop/darwin-xnu-build](https://github.com/blacktop/darwin-xnu-build) for building it.
 

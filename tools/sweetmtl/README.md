@@ -13,12 +13,23 @@ CI); it still describes the layers, the coverage and the tests. What differs her
   `/System/Library/Extensions/SweetMetal.bundle`, the clients file to `/private/var/sweetmtl/clients` and the test
   tools to `/var/root/mtl`. No boot is needed for a new build.
 - **Kernel:** boot-arg `sweetmtl=1` (xnu 0223, from ios-taimen 0329) names the plug-in on the `IOAcceleratorES`.
+  xnu 0224 is that port's GPU hang recovery (0332, 0334, 0362, 0366, 0367, 0373-0379) on the Adreno 530; its
+  boot-args are `sweetgpurecover` (recoveries a minute, default 4), `sweetgpustuck` (ms, default 2000) and
+  `sweetgpuhang=S` (hang the GPU on purpose S seconds after it is up). `tools/pm4dump.py LOG` decodes the command
+  stream a hang leaves in the log. The GX power cycle (0372) is not ported.
+- **Logs:** a client whose stderr is /dev/null writes to `/private/var/sweetmtl/log/<process>.log` instead (read it
+  with `tail` over SSH; started over when past 8 MB). `SWEETMTL_TRACE=1` in `/private/var/sweetmtl/env` adds a line
+  per compiled stage, render pass and command buffer.
+- **Client lists:** `test/mtltest.clients` (the test tool only), `test/maps.clients`, `test/apps.clients` (Maps,
+  Weather, Photos).
+- **sweetgl:** sets `CA_DISABLE_DETACHED=1` in backboardd, as ios-taimen's does, so a Metal layer's drawable stays
+  in backboardd's composite (the kernel's present does not blend a swap's layers).
 - **Mesa, for the Adreno 530:** compute shaders get at most 256 vec4 of constants (`m0/mesa-a5xx-ir3.patch`). With
   268 a kernel read garbage past c255, its image dimensions among them, and wrote outside its image (an SMMU write
   fault 4 MB past the buffer, NaN results).
 - **`mtlabitest`:** `MTLABITEST_ONLY=group[,group]` runs single groups (how the fault above was found).
 
-Results on the Pixel 1 (2026-12-14, kernel 0223):
+Results on the Pixel 1 (2026-12-14, kernels 0223 and 0224):
 
 - `mtlbridgetest`: result 0; compute 0/1000, render 0/64 and IOSurface import 0/4096 wrong; QuartzCore's
   `default.metallib` (iOS 16.7.16, 141 functions): kernels 3 ok 4 failed, pairs 13 ok 8 failed, the counts ios-taimen
@@ -30,6 +41,12 @@ Results on the Pixel 1 (2026-12-14, kernel 0223):
     texture read as raw codes and decoded in the shader is exact.
 - `mtltest` (through Metal.framework and the plug-in): 0 FAIL lines. backboardd gets no device ("not in
   /private/var/sweetmtl/clients") and keeps drawing with sweetgl.
+- GPU hang recovery (kernel 0224, `sweetgpuhang=90`): the stuck fence was noticed after 2 s and the GPU recovered in
+  4 ms (VBIF halted, soft reset, CP restarted, zap shader resumed); the kernel's quad self-test passed after it and
+  backboardd kept drawing.
+- Maps as a client (kernel 0224): the map at 750x1334 with 4 samples into `BGRA8Unorm_sRGB`, resolved; labels,
+  points of interest, the location dot, the controls and the search card; panning works. No refusal in its log, no
+  GPU hang, no SMMU fault. Look Around is not tried.
 
 ---
 

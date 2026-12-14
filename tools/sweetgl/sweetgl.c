@@ -345,6 +345,16 @@ sweetgl_load(void)
 		}
 		return;
 	}
+	/*
+	 * A Metal client's drawable (Maps's map, tools/sweetmtl) comes to backboardd as a layer CoreAnimation "detaches":
+	 * it hands the drawable's surface to the display as swap layer 0 and its own composite of everything else as
+	 * layer 1. The kernel's present copies the layers one over the other, without blending, so the panel showed
+	 * Maps's search card and location puck without the map (and the USB screenshot, which takes the lowest layer,
+	 * the map without them). CA's debug option CA_DISABLE_DETACHED keeps every layer in backboardd's composite, as
+	 * ios-taimen's sweetgl does. QuartzCore reads it with getenv the first time it needs it, after this constructor.
+	 * CA_DISABLE_DETACHED=0 in the sweetenv leaves detaching on.
+	 */
+	setenv("CA_DISABLE_DETACHED", "1", 0);
 	sweetgl_eagl_install();
 	const char *t = getenv("SWEETGL_TEST");
 	if (t && t[0] == '1') {

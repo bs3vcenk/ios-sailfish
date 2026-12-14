@@ -39,6 +39,7 @@ extern "C" int sweet_drm_open(void);
 #define CLIENTS "/private/var/sweetmtl/clients"
 #define ENVFILE "/private/var/sweetmtl/env"
 #define CACHE "/private/var/sweetmtl/cache"
+#define LOGDIR "/private/var/sweetmtl/log"
 
 extern "C" void sweetmtl_logs(const char *s)
 {
@@ -124,6 +125,30 @@ static bool listed(char *why, size_t size)
 	return yes;
 }
 
+/*
+ * Pixel 1 (SSH on the phone): when LOGDIR exists, a client whose stderr is /dev/null (an app, a launchd job) gets
+ * LOGDIR/<process>.log as its stderr instead, so the plug-in's, the runtime's and Mesa's lines can be read with tail
+ * over SSH without a boot-arg naming the process. A terminal, a pipe or a file as stderr is left alone.
+ */
+static void log_file(void)
+{
+	struct stat dir, err;
+	if (stat(LOGDIR, &dir) != 0 || !S_ISDIR(dir.st_mode))
+		return;
+	if (fstat(STDERR_FILENO, &err) != 0 || !S_ISCHR(err.st_mode) || isatty(STDERR_FILENO))
+		return;
+	char path[256];
+	snprintf(path, sizeof(path), LOGDIR "/%s.log", getprogname());
+	/* started again over a file past 8 MB (a trace left on): from the top */
+	struct stat old;
+	int trunc = stat(path, &old) == 0 && old.st_size > (8 << 20) ? O_TRUNC : 0;
+	int fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | trunc, 0666);
+	if (fd < 0)
+		return;
+	dup2(fd, STDERR_FILENO);
+	close(fd);
+}
+
 /* KEY=VALUE lines of the env file into this process's environment (debugging: SWEETMTL_TRACE, SG_DEBUG, FD_MESA_DEBUG, ...). */
 static void read_env(void)
 {
@@ -203,6 +228,7 @@ static void cache_dir(char *cache, size_t size)
 			sm_log("%s: %s, so no Metal device", getprogname(), why);
 			return;
 		}
+		log_file();
 		read_env();
 		/* freedreno renders a client's passes to memory, not through GMEM tiles, as sweetgl has backboardd do (the env
 		 * file can say otherwise). A framebuffer fetch puts a texture barrier before its draw. In GMEM the barrier
