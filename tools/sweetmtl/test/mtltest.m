@@ -26,6 +26,7 @@
  */
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#import <CoreImage/CoreImage.h>
 #import <IOSurface/IOSurfaceRef.h>
 #include <IOKit/IOKitLib.h>
 #include <dlfcn.h>
@@ -500,6 +501,86 @@ static void m2_surfaces(id<MTLDevice> dev, id<MTLCommandQueue> q)
 	unsetenv("SWEETMTL_IOSURFACE");
 }
 
+/*
+ * Core Image on the device (2026-12-17): iOS 16 builds each Core Image program with Metal function stitching, which
+ * the runtime writes as a kernel of its own (runtime/src/stitch.rs). Each filter's result through a Metal context is
+ * compared with Core Image's software renderer, texel by texel. MTLTEST_CI=name runs that filter alone (identity,
+ * colormatrix, affine, blur, over), to tie a GPU fault in the kernel's log to one of them.
+ */
+static CIImage *ci_pattern(unsigned w, unsigned h, unsigned seed)
+{
+	NSMutableData *d = [NSMutableData dataWithLength:w * h * 4];
+	uint8_t *p = d.mutableBytes;
+	for (unsigned y = 0; y < h; y++)
+		for (unsigned x = 0; x < w; x++) {
+			uint8_t *t = p + (y * w + x) * 4;
+			t[0] = (uint8_t)(x * 255 / (w - 1));
+			t[1] = (uint8_t)(y * 255 / (h - 1));
+			t[2] = ((x / 8 + y / 8 + seed) & 1) ? 230 : 40;
+			t[3] = 255;
+		}
+	CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+	CIImage *img = [CIImage imageWithBitmapData:d bytesPerRow:w * 4 size:CGSizeMake(w, h) format:kCIFormatRGBA8 colorSpace:cs];
+	CGColorSpaceRelease(cs);
+	return img;
+}
+
+static void check_core_image(id<MTLDevice> dev)
+{
+	const char *only = getenv("MTLTEST_CI");
+	CIContext *gpu = [CIContext contextWithMTLDevice:dev];
+	CIContext *cpu = [CIContext contextWithOptions:@{ kCIContextUseSoftwareRenderer : @YES }];
+	if (!gpu || !cpu) {
+		line("FAIL", "Core Image", "no %s context", gpu ? "software" : "Metal");
+		return;
+	}
+	const unsigned w = 64, h = 64;
+	CIImage *a = ci_pattern(w, h, 0), *b = ci_pattern(w, h, 1);
+	CGRect r = CGRectMake(0, 0, w, h);
+	struct {
+		const char *name;
+		CIImage *img;
+	} cases[] = {
+		{ "identity", a },
+		{ "colormatrix", [a imageByApplyingFilter:@"CIColorMatrix"
+				       withInputParameters:@{ @"inputRVector" : [CIVector vectorWithX:0 Y:1 Z:0 W:0],
+							      @"inputGVector" : [CIVector vectorWithX:0 Y:0 Z:1 W:0],
+							      @"inputBVector" : [CIVector vectorWithX:1 Y:0 Z:0 W:0] }] },
+		{ "affine", [a imageByApplyingTransform:CGAffineTransformConcat(CGAffineTransformMakeRotation(0.3),
+										     CGAffineTransformMakeScale(0.8, 0.7))] },
+		{ "blur", [[a imageByClampingToExtent] imageByApplyingGaussianBlurWithSigma:3] },
+		{ "over", [[a imageByApplyingFilter:@"CIColorMatrix" withInputParameters:@{ @"inputAVector" : [CIVector vectorWithX:0 Y:0 Z:0 W:0.5] }]
+				imageByCompositingOverImage:b] },
+	};
+	CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+	for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+		if (only && strcmp(only, cases[i].name))
+			continue;
+		uint8_t *g = calloc(w * h, 4), *c = calloc(w * h, 4);
+		double t0 = now_ms();
+		[gpu render:cases[i].img toBitmap:g rowBytes:w * 4 bounds:r format:kCIFormatRGBA8 colorSpace:cs];
+		double ms = now_ms() - t0;
+		[cpu render:cases[i].img toBitmap:c rowBytes:w * 4 bounds:r format:kCIFormatRGBA8 colorSpace:cs];
+		unsigned bad = 0, worst = 0, at = 0;
+		for (unsigned k = 0; k < w * h * 4; k++) {
+			unsigned d = (unsigned)abs((int)g[k] - (int)c[k]);
+			if (d > 2)
+				bad++;
+			if (d > worst) {
+				worst = d;
+				at = k;
+			}
+		}
+		char what[64];
+		snprintf(what, sizeof(what), "Core Image %s", cases[i].name);
+		line(bad ? "FAIL" : "ok", what, "64x64 against the software renderer: %u of %u channels off by more than 2, worst %u at (%u,%u) "
+		     "metal %u software %u (%.1f ms)", bad, w * h * 4, worst, at / 4 % w, at / 4 / w, g[at], c[at], ms);
+		free(g);
+		free(c);
+	}
+	CGColorSpaceRelease(cs);
+}
+
 static int test(void)
 {
 	double t0 = now_ms();
@@ -519,10 +600,16 @@ static int test(void)
 		line("FAIL", "newCommandQueue", "nil");
 		return fails;
 	}
+	if (getenv("MTLTEST_CI")) {
+		check_core_image(dev);
+		printf("mtltest: %d FAIL lines (%.0f ms)\n", fails, now_ms() - t0);
+		return fails;
+	}
 	check_queue(q);
 	check_blits(dev, q, a);
 	check_clear(dev, q);
 	m2_surfaces(dev, q);
+	check_core_image(dev);
 	printf("mtltest: %d FAIL lines (%.0f ms)\n", fails, now_ms() - t0);
 	return fails;
 }

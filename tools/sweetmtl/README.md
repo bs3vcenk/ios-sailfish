@@ -102,6 +102,20 @@ without a device in Core Image's OpenGL fallback (no GL in an app process), with
   over the type-1 (`ci_stdlib.metallib`) libraries, is not built: those libraries are refused and
   `-[NBFunction libraryData]` answers nil, so that path fails with Metal's own error instead of an exception.
 
+- **Spotify's own Metal drawing** (its animated icons: a vector renderer, by its passes Rive's: a 2048x2 `RGBA32Uint`
+  tessellation pass, then a 155x64 pass with four colour attachments) called `presentDrawable:`, which the frontend
+  lacked: Spotify aborted on it. The command buffer now presents from its scheduled handler, as Metal does
+  (`presentDrawable:`, `...atTime:`, `...afterMinimumDuration:`). Those draws are still refused
+  (`MissingDeviceAddress`, a vertex buffer the shaders reach by its GPU address: the root table Photos needs too),
+  so the icons draw nothing. With the fix the user saw no more glitches; before it, diagonal lines and flat coloured
+  parallelograms appeared after Spotify sat idle for about a minute (video, 2026-12-17), cause not pinned down.
+- **GPU read faults:** `SWEET GPU: SMMU fault ... FAR 41a680 FSYNR0 1` (a read near address 0) came in bursts
+  while Core Image ran; `mtltest` ties them to `affine` and `blur`, the filters that sample outside their image.
+  Their output still matches. Mesa's a5xx `emit_border_color` uploads entries for vertex and fragment samplers only,
+  not compute: a suspect, not confirmed. The last Spotify session had none.
+- **`mtltest`** renders five Core Image filters (identity, colour matrix, affine, Gaussian blur, source-over) through
+  the device and compares each with Core Image's software renderer; `MTLTEST_CI=name` runs one alone.
+
 ## Frame rate on the Pixel 1 (2026-12-14)
 
 Measured in Maps with a scripted pan (`tools/phonectl.py drag`, 34 s), the phone hot (thermal level 3: CPUs at

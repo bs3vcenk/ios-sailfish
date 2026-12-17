@@ -52,7 +52,15 @@ fn main() {
     let cd = ComputePipelineDescriptor::new(StageSource::Function(fd));
     let began = std::time::Instant::now();
     match dev.compile_compute_pipeline(&cd, &metal2vulkan::Budget::standard()) {
-        Ok(p) => println!("compiled in {:?}: {:?}", began.elapsed(), p.metal_info),
+        Ok(p) => {
+            println!("compiled in {:?}: {:?}", began.elapsed(), p.metal_info);
+            println!("requirements: {:?}", p.requirements);
+            if let Ok(path) = std::env::var("STITCHCHECK_SPV") {
+                let bytes: Vec<u8> = p.stage.spirv.iter().flat_map(|w| w.to_le_bytes()).collect();
+                std::fs::write(&path, bytes).expect("spv");
+                println!("SPIR-V: {path}");
+            }
+        }
         Err(e) => {
             eprintln!("compile: {e:?}");
             std::process::exit(2);

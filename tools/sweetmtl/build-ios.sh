@@ -125,7 +125,7 @@ ls -la "$B" "$B/_CodeSignature"
 
 echo "== mtltest"
 $CC -x objective-c -fobjc-arc -O2 -Wall -I "$H/test" -o "$OUT/mtltest.unstripped" "$H/test/mtltest.m" \
-	-framework Foundation -framework Metal -framework IOSurface -framework IOKit -framework CoreFoundation
+	-framework Foundation -framework Metal -framework IOSurface -framework IOKit -framework CoreFoundation -framework CoreImage -framework CoreGraphics
 cp "$OUT/mtltest.unstripped" "$OUT/mtltest"
 "$(xcrun --sdk iphoneos --find strip)" -x "$OUT/mtltest"
 codesign -f -s - --entitlements "$H/test/mtltool-ents.plist" "$OUT/mtltest"

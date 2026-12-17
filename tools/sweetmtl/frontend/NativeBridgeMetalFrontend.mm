@@ -941,6 +941,24 @@ static void scheduled(void *context);
  return [self encoder:[NBRenderEncoder new] handle:self.committed?nullptr:nmb_render_encoder_new(_handle,&pass) what:@"renderCommandEncoder"];
 }
 - (void)addScheduledHandler:(MTLCommandBufferHandler)block {if(block)@synchronized(self){[_scheduledHandlers addObject:[block copy]];}}
+// Metal presents a drawable as soon as the command buffer is scheduled: here "scheduled" means the kernel has the GPU work
+// (sg_ctx_flush), so the compositor's later reads of the drawable come after it, as for a client's present after
+// waitUntilScheduled (Maps). Spotify's Rive icons present so (2026-12-17; it aborted on the missing selector).
+- (void)presentDrawable:(id<MTLDrawable>)drawable {
+ if(!drawable)return;
+ if(self.committed){NBLOG(@"native-metal: presentDrawable: after commit");return;}
+ [self addScheduledHandler:^(id<MTLCommandBuffer>){[drawable present];}];
+}
+- (void)presentDrawable:(id<MTLDrawable>)drawable atTime:(CFTimeInterval)time {
+ if(!drawable)return;
+ if(self.committed){NBLOG(@"native-metal: presentDrawable:atTime: after commit");return;}
+ [self addScheduledHandler:^(id<MTLCommandBuffer>){[drawable presentAtTime:time];}];
+}
+- (void)presentDrawable:(id<MTLDrawable>)drawable afterMinimumDuration:(CFTimeInterval)duration {
+ if(!drawable)return;
+ if(self.committed){NBLOG(@"native-metal: presentDrawable:afterMinimumDuration: after commit");return;}
+ [self addScheduledHandler:^(id<MTLCommandBuffer>){[drawable presentAfterMinimumDuration:duration];}];
+}
 - (void)addCompletedHandler:(MTLCommandBufferHandler)block {if(block)@synchronized(self){[_completedHandlers addObject:[block copy]];}}
 - (void)enqueue {}
 - (void)event:(id<MTLEvent>)event value:(uint64_t)value signal:(bool)signal {
