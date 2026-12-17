@@ -6,7 +6,7 @@ This project ports Apple's open-source XNU kernel (xnu-8796, the iOS 16 generati
 
 > Experimental, not a usable phone OS. Many things are missing or stubbed (see below) and Apple's security model is mostly switched off. It installs into the `userdata` partition and so **erases Android's user data**.
 
-## Status (2026-12-14)
+## Status (2026-12-17)
 
 - Boots from `fastboot boot` to the lock screen in **about 20 seconds**.
 - **GPU acceleration on the Adreno 530**: CoreAnimation's own OpenGL ES renderer runs on Mesa's freedreno driver, through our own kernel GPU driver.
@@ -18,6 +18,7 @@ This project ports Apple's open-source XNU kernel (xnu-8796, the iOS 16 generati
 - **Location Services**: apps ask for permission and get a position from Wi-Fi positioning (Weather names the city). No GPS. Needs Bluetooth up (`sailfishbt=1`): without it bluetoothd crash-loops and locationd hangs behind it.
 - **HEIC images decode** (patches 0210-0214): iOS's software HEVC decoder was there all along; our IOSurface stood in its way. All 16 stock wallpaper HEIC files decode on the phone and match the same files decoded on a Mac to within 2 levels per channel.
 - **Video plays in Safari** (patch 0215 and `sweetgl`): 640x360 H.264 and HEVC test clips play with the right picture; H.264 held 30 frames/s with none dropped in the best run, with more drops when the SoC is thermally throttled or two clips decode at once. No sound yet.
+- **Bluetooth audio (A2DP)**: a paired speaker (tested: Sony SRS-XG300) plays iOS's audio, AAC at about 32 KB/s over the 3 Mbaud UART (patch 0202). It played with dropouts while Wi-Fi was on, because the QCA6174's Wi-Fi and Bluetooth share the 2.4 GHz radio and our Wi-Fi driver kept 802.11 power save off, so the Wi-Fi firmware could not ask the access point to hold its frames while Bluetooth transmits. Patch 0228 turns station power save on once connected, as Linux's ath10k does; with it the stream plays clean with Wi-Fi on (switching it off live on the same connection brought the dropouts back). `sailfishwlanps=0` or `sysctl kern.sailfish_wlanps=0` turns it off.
 - **The speaker works** (patch 0209): iOS's sounds play through the audio DSP (ADSP) and the TFA9891 amplifier.
 - **Metal for the apps on a list** (patches 0223, 0224 and `tools/sweetmtl`, from ios-taimen): Maps draws its map, with labels, the location dot and its controls, pans, and shows Look Around. The apps named in `/private/var/sweetmtl/clients` get a Metal device that runs on Mesa's freedreno driver; backboardd and SpringBoard keep the OpenGL ES renderer. A hung GPU is reset and restarted by the kernel (4 ms in the test) instead of staying off until the next boot. Boot-arg `sweetmtl=1`.
   It needs the phone's own ADSP firmware (`adsp.mdt`, `adsp.b02`-`b09` from the modem partition) in
@@ -49,7 +50,8 @@ This project ports Apple's open-source XNU kernel (xnu-8796, the iOS 16 generati
 
 ## What does not work (yet)
 
-- **No Bluetooth, cellular, microphones, camera, sensors, GPS, Touch ID or SEP.**
+- **Bluetooth is pairing and A2DP audio only** (no hands-free calls, no microphone over Bluetooth). **No cellular, microphones, camera, sensors, GPS, Touch ID or SEP.**
+- **Wi-Fi joins could stall without an address** until patch 0229: wifid asks the driver for the network it is on, and the driver answered from the newest scan only. locationd scans every few seconds, a scan that missed the access point made wifid see "not associated", and it never started DHCP. The driver now keeps the joined network's record.
 - **Wi-Fi is WPA2-PSK only** (no WPA3, enterprise or open networks yet); 5 GHz is scanned passively, and turning Wi-Fi off does not power the chip down.
 - **No hardware video decoder.** HEIC images and video (H.264, HEVC) decode in software (see Status), so large or high-bitrate video will be slow. The root build still converts the stock wallpapers' HEIC layers to PNG (`tools/wallpaper-heic2png.sh`); that step predates the fix and has not been retired yet.
 - **Metal is partial.** Only apps on the plug-in's client list get a device, and only Maps has been run on it. Photos is left off the list: given a device it draws an empty grid (its shaders need features the runtime lacks), and without one it works as before. Weather's animated backgrounds, Safari's WebGL and third-party apps are untested; CoreAnimation itself still renders with OpenGL ES.

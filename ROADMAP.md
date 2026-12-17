@@ -16,7 +16,7 @@ Cheapest and most useful first.
 
 1. ~~**Sandbox extensions for TCC** (Photos, Music, Podcasts, Health)~~ done in xnu 0204
 2. ~~**Location Services on**~~ done (Wi-Fi positioning; needs `sailfishbt=1`)
-3. **Bluetooth audio (A2DP)**: the codec stand-in
+3. ~~**Bluetooth audio (A2DP)**~~ plays (2026-12-17; Wi-Fi coexistence in xnu 0228)
 4. ~~**Speaker**~~ done in xnu 0209; **microphones** open
 5. **Sensors** (rotation, compass, motion)
 6. **Metal**: ~~Maps~~ draws (xnu 0223, 0224, `tools/sweetmtl`); Weather's effects, Photos and the rest open
@@ -66,10 +66,21 @@ Done out of order, because it shortens every test: ~~USB networking and logs ove
 - **Sources:** ios-taimen `tools/taimen/mkrootfix.py --locationd` and `NOTES-taimen.md` boots 190-193;
   qcom-toolbox/ios-umi `NOTES.md` 2026-10-31.
 
-### 3. Bluetooth audio (A2DP)
+### 3. Bluetooth audio (A2DP) (plays, 2026-12-17)
 
-- **Our state:** the speaker connects and stays connected (xnu 0202), but there is no sound and mediaserverd
-  aborts on playback.
+- **Result:** on xnu 0227 a paired Sony SRS-XG300 played a test tone from Safari with no mediaserverd abort: the
+  "Hawking" stand-in device (`tools/sweetaudio`, since xnu 0201/0209) is what ios-sweet's fix below provides. The
+  stream is AAC, 447 ACL packets / 316 KB every 10 s (the right rate for 256 kbit/s). It stuttered while Wi-Fi was
+  on and played clean with Wi-Fi off. **Cause:** our Wi-Fi driver kept 802.11 power save off; on the shared-antenna
+  QCA6174 the Wi-Fi firmware then cannot ask the AP to hold frames while Bluetooth has the radio. **Fix:** xnu 0228,
+  station power save once connected (ath10k's parameters). A/B on one connection with `sysctl kern.sailfish_wlanps`:
+  on clean, off choppy (by ear, user).
+- **Still open:** `SAILFISH BT: rx resync` about once a second while streaming (the 0202 receive-path recovery,
+  `snap 8 < taken 16` every time: the stale event of an 8-byte Number-of-Completed-Packets event raced with the next
+  one; no audible effect seen); bluetoothd's one "Bluetooth fatal error ... reason=1201" before the kernel control is
+  registered at boot (it restarts and works); AVRCP, HFP and the microphone over Bluetooth not tried.
+- **Was:** the speaker connected and stayed connected (xnu 0202), but there was no sound and mediaserverd
+  aborted on playback.
 - **Likely fix:** tlnlyb2/ios-sweet (also angelo-lign/ios-sweet), commit "Bluetooth audio plays: SweetCodec
   'Hawking' device, btd at 3.2 Mbaud": VirtualAudio built the AP -> A2DP route but dropped it, because every route
   of the default virtual audio device needs a mandatory codec device. A stand-in codec device fixed it. Their

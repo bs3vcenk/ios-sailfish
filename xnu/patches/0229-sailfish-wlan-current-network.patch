@@ -1,0 +1,65 @@
+diff --git a/bsd/dev/sailfish_wlan.c b/bsd/dev/sailfish_wlan.c
+index 2892d10..1c651a8 100644
+--- a/bsd/dev/sailfish_wlan.c
++++ b/bsd/dev/sailfish_wlan.c
+@@ -2050,6 +2050,14 @@ static struct wl_net {
+ 	uint8_t ie[1024];
+ } wl_nets[WL_NETS];
+ static uint32_t wl_nnets, wl_scan_next;         /* entries; next one SCAN_RESULT returns */
++/*
++ * 0229: the joined BSS's record, kept from the scan the join used. CURRENT_NETWORK
++ * looked for the joined BSSID in the last scan only: locationd scans every few
++ * seconds, a scan that missed the AP (off-channel, 5 to 9 networks a scan) made
++ * wifid see "not associated" (ENXIO), and it never brought the link up for DHCP.
++ */
++static struct wl_net wl_cur;
++static bool wl_cur_valid;
+ static volatile bool wl_scan_req;               /* wifid asked for a scan (SCAN_REQ): wl_run does it */
+ 
+ /* wifid's join / leave / power requests for the Wi-Fi thread (under wl_ifq_lock), and their state. */
+@@ -3159,6 +3167,10 @@ sailfish_wlan_a80211(int set, uint32_t type, int32_t *val, user_addr_t data, uin
+ 				if (type == A80211_CURRENT_NETWORK && (!up || memcmp(wl_nets[i].bssid, wl_bss.bssid, 6) != 0)) {
+ 					continue;
+ 				}
++				if (type == A80211_CURRENT_NETWORK) {
++					wl_cur = wl_nets[i];    /* fresher signal for the copy (0229) */
++					wl_cur_valid = true;
++				}
+ 				bzero(r, sizeof(r));
+ 				wl_a80211_asr(r, &wl_nets[i]);
+ 				if (type == A80211_SCAN_RESULT) {
+@@ -3167,6 +3179,16 @@ sailfish_wlan_a80211(int set, uint32_t type, int32_t *val, user_addr_t data, uin
+ 				err = copyout(r, data, *len < sizeof(r) ? *len : sizeof(r));
+ 				break;
+ 			}
++			if (err == ENXIO && type == A80211_CURRENT_NETWORK && up && wl_cur_valid &&
++			    memcmp(wl_cur.bssid, wl_bss.bssid, 6) == 0) {
++				bzero(r, sizeof(r));
++				wl_a80211_asr(r, &wl_cur);      /* the last scan missed the AP (0229) */
++				static unsigned fallbacks;
++				if (fallbacks++ < 4) {
++					printf("SAILFISH WLAN: CURRENT_NETWORK from the join's record (last scan missed the AP, %u)\n", fallbacks);
++				}
++				err = copyout(r, data, *len < sizeof(r) ? *len : sizeof(r));
++			}
+ 			break;
+ 		}
+ 	}
+@@ -3761,6 +3783,17 @@ retry:
+ 		return false;
+ 	}
+ 	printf("SAILFISH WLAN: CONNECTED to \"%s\" (WPA2-PSK, CCMP)\n", wl_ssid);
++	wl_cur_valid = false;
++	for (uint32_t i = 0; i < wl_nnets; i++) {
++		if (memcmp(wl_nets[i].bssid, wl_bss.bssid, 6) == 0) {
++			wl_cur = wl_nets[i];                    /* 0229 */
++			wl_cur_valid = true;
++			break;
++		}
++	}
++	if (!wl_cur_valid) {
++		printf("SAILFISH WLAN: joined BSS not in the last scan: CURRENT_NETWORK waits for one that has it\n");
++	}
+ 	wl_powersave();
+ 	return true;
+ }

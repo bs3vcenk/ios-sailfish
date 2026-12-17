@@ -1,0 +1,108 @@
+diff --git a/bsd/dev/sailfish_wlan.c b/bsd/dev/sailfish_wlan.c
+index 56fdda4..2892d10 100644
+--- a/bsd/dev/sailfish_wlan.c
++++ b/bsd/dev/sailfish_wlan.c
+@@ -29,6 +29,7 @@
+ #include <libkern/crypto/sha1.h>
+ #include <libkern/crypto/aes.h>
+ #include <sys/random.h>
++#include <sys/sysctl.h>
+ #include <sys/kpi_mbuf.h>
+ #include <sys/kpi_socket.h>
+ #include <sys/sockio.h>
+@@ -2275,6 +2276,7 @@ scan:
+ #define WMI_PEER_SET_PARAM_CMDID        0x6004u
+ #define WMI_PEER_ASSOC_CMDID            0x6005u
+ #define WMI_STA_PS_MODE_CMDID           0x9001u
++#define WMI_STA_PS_PARAM_CMDID          0x9002u
+ #define WMI_VDEV_START_RESP_EVTID       0x5001u
+ #define WMI_VDEV_STOPPED_EVTID          0x5002u
+ #define WMI_INSTALL_KEY_DONE_EVTID      0x5003u
+@@ -2291,6 +2293,9 @@ scan:
+ #define TAG_PEER_ASSOC                  0x65u
+ #define TAG_VHT_RATE_SET                0x66u
+ #define TAG_STA_PS_MODE                 0x6cu
++#define TAG_STA_PS_PARAM                0x6du
++static int wl_ps_want, wl_ps_applied;           /* 0228, below */
++static void wl_powersave(void);
+ #define D_TXFRAG                        0x21800u        /* HTT tx fragment lists, 16 bytes per slot: {paddr, len}, {0, 0} */
+ #define D_TXF                           0x22000u        /* HTT tx frames, 2 KB per slot */
+ #define WL_TXSLOTS                      32u             /* slot = msdu id % 32; the firmware holds at most 31 */
+@@ -3111,7 +3116,7 @@ sailfish_wlan_a80211(int set, uint32_t type, int32_t *val, user_addr_t data, uin
+ 			w[2] = 0;
+ 			n = 12;
+ 			break;
+-		case A80211_POWERSAVE:                  /* value: off */
++		case A80211_POWERSAVE:                  /* value: off (wifid's own setting; the driver's is wl_powersave) */
+ 			*val = 0;
+ 			err = 0;
+ 			break;
+@@ -3496,6 +3501,9 @@ wl_run(void)
+ 			wl_requests();
+ 			bmiss = 0;
+ 		}
++		if (wl_net_up && wl_ps_applied >= 0 && wl_ps_applied != (wl_ps_want ? 1 : 0)) {
++			wl_powersave();                 /* sysctl kern.sailfish_wlanps changed (0228) */
++		}
+ 		if (wl_scan_req) {                      /* wifid (Settings) wants fresh results */
+ 			wl_scan_req = false;
+ 			if (wl_power) {
+@@ -3570,6 +3578,42 @@ wl_leave(void)
+ 	}
+ }
+ 
++/*
++ * 0228: station power save once connected, as ath10k does for QCA6174
++ * (mac.c ath10k_mac_vif_setup_ps and the STA vdev setup): RX wake policy
++ * wake, TX wake threshold always, PS-Poll count no limit, inactivity time
++ * 100 ms, mode enabled. With power save off the firmware cannot tell the AP
++ * to hold frames while Bluetooth has the shared 2.4 GHz antenna: A2DP to a
++ * speaker stuttered while Wi-Fi was on (ch 1) and played clean with Wi-Fi
++ * off. Boot-arg sailfishwlanps=0 keeps power save off (as before).
++ */
++static int wl_ps_want = 1;                      /* boot-arg sailfishwlanps, sysctl kern.sailfish_wlanps */
++static int wl_ps_applied = -1;
++SYSCTL_INT(_kern, OID_AUTO, sailfish_wlanps, CTLFLAG_RW | CTLFLAG_LOCKED, &wl_ps_want, 0, "Wi-Fi station power save (0228)");
++
++static void
++wl_powersave(void)
++{
++	int on = wl_ps_want ? 1 : 0;
++	bool ok = true;
++	if (on) {
++		static const uint32_t params[4][2] = {
++			{ 0, 0 },       /* RX_WAKE_POLICY: wake */
++			{ 1, 1 },       /* TX_WAKE_THRESHOLD: always */
++			{ 2, 0 },       /* PSPOLL_COUNT: no limit */
++			{ 3, 100 },     /* INACTIVITY_TIME: 100 ms */
++		};
++		for (int i = 0; i < 4; i++) {
++			uint32_t v[3] = { 0, params[i][0], params[i][1] };
++			ok = wl_wmi_simple(WMI_STA_PS_PARAM_CMDID, TAG_STA_PS_PARAM, v, 3) && ok;
++		}
++	}
++	uint32_t ps[2] = { 0, (uint32_t)on };          /* vdev 0 */
++	ok = wl_wmi_simple(WMI_STA_PS_MODE_CMDID, TAG_STA_PS_MODE, ps, 2) && ok;
++	wl_ps_applied = on;
++	printf("SAILFISH WLAN: power save %s%s\n", on ? "on (inactivity 100 ms)" : "off", ok ? "" : ", A COMMAND FAILED");
++}
++
+ /* Join wl_bss: vdev start, peer, auth, assoc, 4-way handshake, peer authorized. */
+ static bool
+ wl_join(void)
+@@ -3717,6 +3761,7 @@ retry:
+ 		return false;
+ 	}
+ 	printf("SAILFISH WLAN: CONNECTED to \"%s\" (WPA2-PSK, CCMP)\n", wl_ssid);
++	wl_powersave();
+ 	return true;
+ }
+ 
+@@ -3920,6 +3965,7 @@ sailfish_wlan_init(void)
+ 	wl_unescape((char *)wl_ssid);
+ 	wl_unescape((char *)wl_psk);
+ 	(void)PE_parse_boot_argn("sailfishdrop", &wl_drop_test, sizeof(wl_drop_test));
++	(void)PE_parse_boot_argn("sailfishwlanps", &wl_ps_want, sizeof(wl_ps_want));
+ 	if (!on) {
+ 		return;
+ 	}
