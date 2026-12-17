@@ -351,6 +351,9 @@ static NBTexture *textureOnBuffer(NBBuffer *buffer,MTLTextureDescriptor *d,NSUIn
 @implementation NBFunction
 - (void)dealloc {nmb_function_release(_handle);}
 - (MTLFunctionOptions)options {return MTLFunctionOptionNone;}
+// -[_MTLFunction libraryData], which Metal's newLibraryWithCIFilters: (Core Image's other path) reads each function's bitcode
+// through: none, so that call fails with Metal's own "invalid bitcode size 0" error instead of an unrecognized selector.
+- (id)libraryData {return nil;}
 @end
 // The target's own accessors of MTLFunctionConstantValues (as the offline frontend reads them); their ABI is checked before any call.
 @interface MTLFunctionConstantValues (NBOriginalConstantAccess)
@@ -1558,6 +1561,60 @@ static char sweetMemoryOwnerKey;
  return [(id<MTLDevice>)self newLibraryWithURL:url error:error];
 }
 - (id<MTLLibrary>)newDefaultLibrary {return [(id<MTLDevice>)self newDefaultLibraryWithBundle:[NSBundle mainBundle] error:nil];}
+// Function stitching (Core Image's programs on iOS 16: CI::MetalDAG builds an MTLStitchedLibraryDescriptorSPI of one
+// compute graph, ciKernelMain, over its [[stitchable]] functions, and asks for the library through the SPI). Each graph
+// goes to the runtime as text (sweetmtl-runtime's stitch module), which writes it as an AIR module that calls the
+// functions through visible-function references; the translator links them when a pipeline is made.
+static bool stitchClass(id o,const char *name){Class c=objc_getClass(name);return c&&[o isKindOfClass:c];}
+static NSUInteger stitchValue(id o,NSString *key){id v=nil;@try{v=[o valueForKey:key];}@catch(NSException *){}return [v respondsToSelector:@selector(unsignedIntegerValue)]?[v unsignedIntegerValue]:0;}
+static NSString *stitchSpec(id graph,NSString **why) {
+ NSMutableArray *nodes=[NSMutableArray arrayWithArray:[graph valueForKey:@"nodes"]?:@[]];
+ id output=[graph valueForKey:@"outputNode"];
+ if(output&&[nodes indexOfObjectIdenticalTo:output]==NSNotFound)[nodes addObject:output];
+ NSMutableString *spec=[NSMutableString stringWithFormat:@"graph %@ kernel\n",[graph valueForKey:@"functionName"]];
+ for(id node in nodes) {
+  if(!stitchClass(node,"MTLFunctionStitchingFunctionNode")){*why=[NSString stringWithFormat:@"a %s node",object_getClassName(node)];return nil;}
+  BOOL early=[node respondsToSelector:NSSelectorFromString(@"isEarlyReturn")]&&stitchValue(node,@"isEarlyReturn");
+  [spec appendFormat:@"node %d %@\n",early?1:0,[node valueForKey:@"name"]];
+  for(id a in (NSArray *)[node valueForKey:@"arguments"]) {
+   if(stitchClass(a,"MTLFunctionStitchingFunctionNode")){
+    NSUInteger k=[nodes indexOfObjectIdenticalTo:a];if(k==NSNotFound){*why=@"an argument node outside the graph";return nil;}
+    [spec appendFormat:@"in node %lu\n",(unsigned long)k];
+   }
+   else if(stitchClass(a,"MTLFunctionStitchingBuiltinThreadPositionInGrid"))[spec appendString:@"in tpig\n"];
+   else if(stitchClass(a,"MTLFunctionStitchingInputBufferAddress"))
+    [spec appendFormat:@"in buf %lu %lu %lu\n",(unsigned long)stitchValue(a,@"bindIndex"),(unsigned long)stitchValue(a,@"byteOffset"),(unsigned long)stitchValue(a,@"dereference")];
+   else if(stitchClass(a,"MTLFunctionStitchingInputTexture"))[spec appendFormat:@"in tex %lu\n",(unsigned long)stitchValue(a,@"bindIndex")];
+   else if(stitchClass(a,"MTLFunctionStitchingInputSampler"))[spec appendFormat:@"in smp %lu\n",(unsigned long)stitchValue(a,@"bindIndex")];
+   else {*why=[NSString stringWithFormat:@"a %s input",object_getClassName(a)];return nil;}
+  }
+  for(id d in (NSArray *)[node valueForKey:@"controlDependencies"]) {
+   NSUInteger k=[nodes indexOfObjectIdenticalTo:d];if(k==NSNotFound){*why=@"a dependency outside the graph";return nil;}
+   [spec appendFormat:@"dep %lu\n",(unsigned long)k];
+  }
+ }
+ if(output)[spec appendFormat:@"output %lu\n",(unsigned long)[nodes indexOfObjectIdenticalTo:output]];
+ [spec appendString:@"end\n"];
+ return spec;
+}
+static id<MTLLibrary> stitchedLibrary(id descriptor,NSError **error) {
+ NSArray *graphs=[descriptor valueForKey:@"functionGraphs"];NSArray *functions=[descriptor valueForKey:@"functions"];
+ NSString *why=nil;
+ if(graphs.count!=1){why=[NSString stringWithFormat:@"%lu graphs (one is built)",(unsigned long)graphs.count];}
+ NSString *spec=why?nil:stitchSpec(graphs.firstObject,&why);
+ std::vector<NmbFunction *> handles;
+ for(id f in functions){if(![f isKindOfClass:[NBFunction class]]){why=@"a foreign function";break;}handles.push_back([(NBFunction *)f handle]);}
+ if(why){NBLOG(@"native-metal: stitched library refused: %@",why);if(error)*error=nbError(why);return nil;}
+ const uint64_t began=nowUs();
+ NmbLibrary *handle=nmb_library_new_stitched(gDevice,spec.UTF8String,handles.data(),(uint32_t)handles.size());gTimeLibrary.add(began);
+ if(!handle){NBLOG(@"native-metal: stitched library refused: %@\n%@",lastError(),spec);if(error)*error=nbError([NSString stringWithFormat:@"stitched library: %@",lastError()]);return nil;}
+ NBLibrary *library=[NBLibrary new];library.handle=handle;if(error)*error=nil;return (id<MTLLibrary>)library;
+}
+- (id)newLibraryWithStitchedDescriptor:(id)descriptor error:(NSError **)error {return stitchedLibrary(descriptor,error);}
+- (id)newLibraryWithDescriptorSPI:(id)descriptor error:(NSError **)error {return stitchedLibrary(descriptor,error);}
+- (void)newLibraryWithStitchedDescriptor:(id)descriptor completionHandler:(void (^)(id<MTLLibrary>,NSError *))handler {
+ NSError *error=nil;id<MTLLibrary> library=stitchedLibrary(descriptor,&error);handler(library,error);
+}
 - (id<MTLComputePipelineState>)newComputePipelineStateWithFunction:(id<MTLFunction>)function error:(NSError **)error {
  return [(id<MTLDevice>)self newComputePipelineStateWithFunction:function options:MTLPipelineOptionNone reflection:nil error:error];
 }

@@ -898,6 +898,36 @@ pub unsafe extern "C" fn nmb_library_new(device: *mut NmbDevice, bytes: *const c
     })
 }
 
+/// `newLibraryWithStitchedDescriptor:` / `newLibraryWithDescriptorSPI:`: the graph `spec` (sweetmtl-runtime's
+/// `stitch` module) over `functions`.
+///
+/// # Safety
+/// `spec` is a C string; `functions` holds `count` function handles.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nmb_library_new_stitched(device: *mut NmbDevice, spec: *const c_char, functions: *const *const NmbFunction,
+                                                  count: u32) -> *mut NmbLibrary {
+    guard(std::ptr::null_mut(), || {
+        let device = &get(device)?.0;
+        if spec.is_null() || (functions.is_null() && count > 0) {
+            return Err("null stitching spec or functions".into());
+        }
+        // SAFETY: the caller's contract.
+        let spec = unsafe { CStr::from_ptr(spec) }.to_str().map_err(e("stitching spec"))?;
+        let handles = if count == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(functions, count as usize) } };
+        let mut list = Vec::new();
+        for &h in handles {
+            if h.is_null() {
+                return Err("null stitched function".into());
+            }
+            // SAFETY: a live handle (the caller's contract).
+            list.push(unsafe { &*h }.0.clone());
+        }
+        let library = device.new_library_with_stitched_graph(spec, &list).map_err(e("stitched library"))?;
+        let names = library.function_names();
+        Ok(boxed(NmbLibrary(library, names)))
+    })
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_library_release(library: *mut NmbLibrary) {
     release(library)

@@ -19,7 +19,7 @@ Cheapest and most useful first.
 3. ~~**Bluetooth audio (A2DP)**~~ plays (2026-12-17; Wi-Fi coexistence in xnu 0228)
 4. ~~**Speaker**~~ done in xnu 0209; **microphones** open
 5. **Sensors** (rotation, compass, motion)
-6. **Metal**: ~~Maps~~ draws (xnu 0223, 0224, `tools/sweetmtl`); Weather's effects, Photos and the rest open
+6. **Metal**: ~~Maps~~ draws (xnu 0223, 0224, `tools/sweetmtl`), ~~Core Image~~ (Spotify) runs; Weather's effects, Photos and the rest open
 
 Then, as wanted: Weather data and App Store browsing (sapd), video and HEIC decode, flashlight,
 keychain storage, Wi-Fi improvements, camera, cellular.
@@ -123,6 +123,12 @@ Done out of order, because it shortens every test: ~~USB networking and logs ove
 - **Result:** Maps draws its map (labels, points of interest, the location dot), its controls and the search card,
   pans, and shows Look Around; no Metal refusal and no GPU hang in the runs so far. The test tools pass as on the Adreno 540
   (`tools/sweetmtl/README.md` has the numbers).
+- **Core Image (2026-12-17):** Spotify crashed at launch: Core Image fell back to OpenGL, which apps do not have,
+  and with a Metal device it asked for something the device did not implement. iOS 16's Core Image builds each of its
+  programs with Metal function stitching (a graph of `[[stitchable]]` functions, private API). SweetMetal now writes
+  such a graph as a shader module of its own that calls the functions, and the translator links them in. Spotify
+  draws right and plays (the user); it feels laggy, which is the UI's CPU load (backboardd 58 %, Spotify 43 %), not
+  Metal. `tools/sweetmtl/README.md` "Core Image: function stitching" has the details and `stitchcheck`, a Mac check.
 - **What it took here:**
   - xnu 0223: boot-arg `sweetmtl=1` names the plug-in bundle on the `IOAcceleratorES` (ios-taimen 0329).
   - xnu 0224: GPU hang recovery (ios-taimen 0332 and its follow-ups). A deliberate hang (`sweetgpuhang=90`) was
@@ -133,7 +139,7 @@ Done out of order, because it shortens every test: ~~USB networking and logs ove
     as a layer of its own, and the kernel copies a swap's layers over each other without blending: the panel showed
     the search card and the location dot without the map.
 - **Open:**
-  - Only Maps has drawn through it, Look Around included (the street imagery in its panel at 710x534, the
+  - Only Maps and Spotify have run on it; Maps with Look Around included (the street imagery in its panel at 710x534, the
     coverage lines on the map; no refusal, no GPU hang or SMMU fault). Weather opened without asking for a device
     (no forecast data, so no animated background). Safari's WebGL and the poster extensions are not tried.
   - **Photos as a client draws an empty grid**, so it is not on the client lists (without a device it uses its

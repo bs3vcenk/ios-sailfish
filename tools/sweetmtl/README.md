@@ -20,7 +20,8 @@ CI); it still describes the layers, the coverage and the tests. What differs her
 - **Logs:** a client whose stderr is /dev/null writes to `/private/var/sweetmtl/log/<process>.log` instead (read it
   with `tail` over SSH; started over when past 8 MB). `SWEETMTL_TRACE=1` in `/private/var/sweetmtl/env` adds a line
   per compiled stage, render pass and command buffer.
-- **Client lists:** `test/mtltest.clients` (the test tool only), `test/maps.clients` (the one on the phone),
+- **Client lists:** `test/mtltest.clients` (the test tool only), `test/maps.clients` (the one on the phone: Maps and
+  Spotify),
   `test/apps.clients` (Maps and Weather). Photos (`MobileSlideShow`) stays off the list: with a device it draws an
   empty grid (ROADMAP item 6 says what its draws still need), without one it works.
 - **Metal's private limits table** (`fillLimits` in the frontend): `-[_MTLDevice limits]` points at a struct inside
@@ -61,6 +62,45 @@ Results on the Pixel 1 (2026-12-14, kernels 0223 and 0224):
 - Maps as a client (kernel 0224): the map at 750x1334 with 4 samples into `BGRA8Unorm_sRGB`, resolved; labels,
   points of interest, the location dot, the controls and the search card; panning works. No refusal in its log, no
   GPU hang, no SMMU fault. Look Around opens and shows its imagery (a 710x534 pass besides the map's), also without a refusal.
+
+## Core Image: function stitching (2026-12-17, Spotify)
+
+iOS 16's Core Image makes each program of an image's render graph with Metal **function stitching**: `CI::MetalDAG`
+fills an `MTLStitchedLibraryDescriptorSPI` with one graph, a compute kernel `ciKernelMain`, over Core Image's
+`[[stitchable]]` functions (`ci_stdlib_stitchable.metallib`, `ci_filters_stitchable.metallib`), and asks the device
+for the library through `newLibraryWithDescriptorSPI:error:`. Metal's own implementation compiles the graph with
+Apple's GPU compiler, which this device does not have; before, Spotify (which makes a `CIContext` at launch) crashed:
+without a device in Core Image's OpenGL fallback (no GL in an app process), with one on `-[NBFunction libraryData]`.
+
+- **The frontend** (`newLibraryWithDescriptorSPI:`, `newLibraryWithStitchedDescriptor:`) writes the graph as text:
+  its nodes (`isEarlyReturn` is the SPI's: a node whose `true` ends the kernel), their inputs (another node's
+  result, `thread_position_in_grid`, a texture, a sampler, buffer 0 at a byte offset either loaded or as a pointer)
+  and their control dependencies.
+- **The runtime** (`runtime/src/stitch.rs`) writes that graph as an AIR module of its own, as bitcode: the kernel
+  with its `!air.kernel` argument table, one call per node to a `<name>.MTL_VISIBLE_FN_REF` stub in section
+  `air.externally_defined` with `!air.visible_function_references` naming the function, as Metal's compiler writes a
+  call to an `extern` visible function. Each function's signature comes from its own module (the translator's
+  decoder, with the typed-pointer pointees it keeps): a stitched argument is the value its stitching type's
+  `load_argument` returns, passed as one parameter or (a struct, `coreimage::Sampler`) one parameter per field; a
+  texture's access is read from that helper's mangled name (`metal::texture2d<float, access::write>`). Matrices are
+  loaded from the buffer column by column, as the compiler does.
+- **The translator** links the stitchable functions into that kernel when the pipeline is made
+  (`FunctionDescriptor::linked`, the runtime `Function`'s `linked`), as for any visible function; nothing in
+  metal2vulkan is changed.
+- **Half-float output:** Core Image writes `RGBA16Float` intermediates; the translator writes them as the bits Metal
+  stores, through the texture's `R16G16B16A16_UINT` view (`StorageImageClass::HalfBits`, an alias view). The runtime
+  now takes that variant (`without_supported`): the plan's view format is the Gallium image view's.
+- **`stitchcheck/`** checks a graph on the Mac: `CARGO_TARGET_DIR=... cargo run --manifest-path
+  tools/sweetmtl/stitchcheck/Cargo.toml -- SPEC OUT.air ci_stdlib_stitchable.metallib ci_filters_stitchable.metallib`
+  (the metallibs copied from the phone's `CoreImage.framework`) writes the module, decodes it and compiles the
+  pipeline for the a540 profile; `xcrun metal-opt -S OUT.air` (Xcode 15.4) runs LLVM's verifier over it.
+  `stitchcheck/specs/` has three graphs Spotify made (sRGB read, affine + Gaussian reduce, source-over).
+- **Result:** Spotify (TrollStore, in `test/maps.clients`) runs on the device: pages, album art and backgrounds look
+  right and it plays (the user, 2026-12-17). It feels laggy; with it in front backboardd takes 58 % of a CPU and
+  Spotify 43 %, Core Image's Metal work is occasional (no repeated compiles). Only kernel graphs and the inputs above
+  are built; another kind is refused with its name in the log. Core Image's other path, `newLibraryWithCIFilters:`
+  over the type-1 (`ci_stdlib.metallib`) libraries, is not built: those libraries are refused and
+  `-[NBFunction libraryData]` answers nil, so that path fails with Metal's own error instead of an exception.
 
 ## Frame rate on the Pixel 1 (2026-12-14)
 

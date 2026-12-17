@@ -2,3 +2,5 @@
 # backboardd and SpringBoard are not listed: they stay on GLES (sweetgl).
 mtltest
 Maps
+# Spotify: Core Image on Metal (function stitching, 2026-12-17); without a device it crashes in Core Image's GL fallback.
+Spotify

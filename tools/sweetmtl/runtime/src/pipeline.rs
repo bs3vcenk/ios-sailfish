@@ -440,13 +440,18 @@ impl Plans {
 ///   alias view, no RGBX twin), written as it is (`Identity`) or rounded to `half` as Metal stores
 ///   it by the shader (`HalfTowardZero`, `HalfQuietNan`); the plan's view of the bound texture is
 ///   bound as any storage image. Metal Performance Shaders' kernels write half-float images so
-///   (PridePosterExtension, boot 251).
+///   (PridePosterExtension, boot 251). Also a half-float texture written through its unsigned integer view
+///   (`HalfBits`, an alias view), bound in the view's format.
 fn without_supported(key: &VariantKey) -> VariantKey {
     let mut rest = key.clone();
     rest.storage_images.retain(|_, c| {
-        !(c.alias.is_none()
-            && !c.x_channel
-            && matches!(c.class, StorageImageClass::Identity | StorageImageClass::HalfTowardZero | StorageImageClass::HalfQuietNan))
+        let own_format = c.alias.is_none()
+            && matches!(c.class, StorageImageClass::Identity | StorageImageClass::HalfTowardZero | StorageImageClass::HalfQuietNan);
+        // A half-float texture written as the bits Metal stores, through its unsigned integer view of the same size
+        // (R16G16B16A16_UINT for RGBA16Float): the view's format is the image view's (`sg_ctx_set_image`), as for any
+        // storage image. Core Image writes its RGBA16Float intermediates so (Spotify, 2026-12-17).
+        let half_bits = c.alias.is_some() && c.class == StorageImageClass::HalfBits;
+        !(!c.x_channel && (own_format || half_bits))
     });
     rest.srgb_textures.clear();
     rest.address_maps.clear();

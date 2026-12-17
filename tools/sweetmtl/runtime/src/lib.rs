@@ -24,6 +24,7 @@ pub mod library;
 pub mod pipeline;
 pub mod resource;
 pub(crate) mod stats;
+pub mod stitch;
 pub mod sync;
 
 pub use command::{CommandBuffer, CommandBufferStatus, CommandQueue, Handler, UsedResources};

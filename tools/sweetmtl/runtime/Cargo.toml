@@ -14,4 +14,5 @@ path = "src/lib.rs"
 # The metal2vulkan translator at the pin with flame's patches (tools/sweetmtl/m2v-fetch.sh puts
 # it, or a link to an existing checkout, at tools/sweetmtl/m2v).
 metal2vulkan = { path = "../m2v/crates/metal2vulkan" }
+metal2vulkan-air = { path = "../m2v/crates/metal2vulkan-air" }
 libc = "0.2"

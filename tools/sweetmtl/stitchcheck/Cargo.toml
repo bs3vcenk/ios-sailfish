@@ -1,0 +1,15 @@
+[package]
+name = "stitchcheck"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Mac-side check of sweetmtl-runtime's function stitching: a graph's AIR module, decoded and compiled by the translator"
+
+[workspace]
+
+[dependencies]
+metal2vulkan = { path = "../m2v/crates/metal2vulkan" }
+metal2vulkan-air = { path = "../m2v/crates/metal2vulkan-air" }
+
+[profile.dev.package."*"]
+opt-level = 2

@@ -104,6 +104,7 @@ bool nmb_texture_get_bytes(const NmbTexture *, void *bytes, uint64_t bytes_per_r
 
 /* A metallib (a universal one gives its AIR64 slice), or with air set bare AIR bitcode. */
 NmbLibrary *nmb_library_new(NmbDevice *, const void *bytes, size_t length, bool air);
+NmbLibrary *nmb_library_new_stitched(NmbDevice *, const char *spec, NmbFunction *const *functions, uint32_t count);
 void nmb_library_release(NmbLibrary *);
 uint32_t nmb_library_function_count(const NmbLibrary *);
 size_t nmb_library_function_name(const NmbLibrary *, uint32_t index, char *out, size_t size);

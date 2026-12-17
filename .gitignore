@@ -48,3 +48,5 @@ tools/sweet-trace/dsc-syms.pickle
 tools/sweetmtl/m2v
 tools/sweetmtl/out/
 tools/sweetmtl/runtime/Cargo.lock
+tools/sweetmtl/stitchcheck/target/
+tools/sweetmtl/stitchcheck/Cargo.lock
